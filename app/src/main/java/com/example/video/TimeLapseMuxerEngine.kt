@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.camera.core.ImageProxy
+import com.example.cameracore.VideoCodec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -33,7 +34,13 @@ class TimeLapseMuxerEngine(private val context: Context) {
     private var outputFps = 24
     private var lastPtsUs = -1L
 
-    fun startSession(targetWidth: Int, targetHeight: Int, fps: Int, bitrateMbps: Int): Boolean = synchronized(lock) {
+    fun startSession(
+        targetWidth: Int,
+        targetHeight: Int,
+        fps: Int,
+        bitrateMbps: Int,
+        codecType: VideoCodec = VideoCodec.H264
+    ): Boolean = synchronized(lock) {
         stopAndDiscard()
         width = ((targetWidth / 16) * 16).coerceAtLeast(320)
         height = ((targetHeight / 16) * 16).coerceAtLeast(240)
@@ -43,24 +50,39 @@ class TimeLapseMuxerEngine(private val context: Context) {
         trackIndex = -1
         muxerStarted = false
 
+        val requestedMime = codecType.mimeType
         return@synchronized try {
             val file = File(context.cacheDir, "cinepro_tl_${System.currentTimeMillis()}.mp4")
             outputFile = file
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps.coerceIn(2, 50) * 1_000_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, outputFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            val configured = tryConfigureEncoder(requestedMime, bitrateMbps)
+                ?: tryConfigureEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, bitrateMbps)
+            if (configured == null) {
+                stopAndDiscard()
+                return@synchronized false
             }
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
+            codec = configured
             muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             true
         } catch (_: Exception) {
             stopAndDiscard()
             false
+        }
+    }
+
+    private fun tryConfigureEncoder(mime: String, bitrateMbps: Int): MediaCodec? {
+        return try {
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps.coerceIn(2, 50) * 1_000_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, outputFps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            MediaCodec.createEncoderByType(mime).apply {
+                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                start()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

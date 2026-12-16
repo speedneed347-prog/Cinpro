@@ -845,12 +845,20 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
 
         viewModelScope.launch {
+            val cinemaMeta = com.example.photo.PhotoCinemaMetadata(
+                iso = s.manualSettings.iso ?: s.telemetry.currentIso,
+                exposureTimeNs = s.manualSettings.shutterSpeedNs ?: s.telemetry.currentShutterNs,
+                aperture = s.manualSettings.aperture ?: profile?.lens?.maxAperture,
+                focalLengthMm = s.manualSettings.selectedFocalLengthMm ?: profile?.lens?.focalLengthMm,
+                slateTag = s.slateConfig.formattedTag
+            )
             val result = container.photoEngine.capturePhoto(
                 imageCapture = ic,
                 executor = container.cameraSessionController.getCaptureExecutor(),
                 config = s.photoConfig,
                 rawSupported = profile?.supportsRawDng == true,
                 heicSupported = profile?.supportsHeic == true,
+                cinemaMeta = cinemaMeta,
                 onCountdownTick = { sec -> _uiState.update { it.copy(countdownSeconds = sec) } },
                 onBurstProgress = { cur, tot -> _uiState.update { it.copy(burstProgress = cur to tot) } }
             )
@@ -977,7 +985,8 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             targetWidth = w,
             targetHeight = h,
             fps = s.videoConfig.targetFps.coerceIn(15, 30),
-            bitrateMbps = s.videoConfig.bitrateMbps.coerceAtMost(appPreferences.value.performanceProfile.maxBitrateCapMbps)
+            bitrateMbps = s.videoConfig.bitrateMbps.coerceAtMost(appPreferences.value.performanceProfile.maxBitrateCapMbps),
+            codecType = s.videoConfig.codec
         )
         if (!started) {
             isProxyActiveForSession = false
@@ -1128,7 +1137,8 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             targetWidth = res.width.coerceAtMost(1920),
             targetHeight = res.height.coerceAtMost(1080),
             fps = s.videoConfig.timeLapseOutputFps,
-            bitrateMbps = s.videoConfig.bitrateMbps
+            bitrateMbps = s.videoConfig.bitrateMbps,
+            codecType = s.videoConfig.codec
         )
         if (!started) {
             showBanner("Unable to initialize MediaCodec Time-Lapse encoder")

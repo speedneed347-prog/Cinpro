@@ -229,22 +229,30 @@ class AudioEngine(private val context: Context) {
                 var countR = 0
 
                 val gain = config.gainMultiplier.coerceIn(0.25f, 3.0f)
-                val applyWind = config.windNoiseReduction
+                val applyWind = config.windNoiseReduction && config.highPassCutoffHz > 0
+                val hpfAlpha = when (config.highPassCutoffHz) {
+                    in 1..90 -> 0.96f
+                    in 91..110 -> 0.94f
+                    else -> 0.91f
+                }
 
                 for (i in 0 until read) {
                     var s = shorts[i].toFloat() * gain
                     if (applyWind) {
                         if (!isStereo || i % 2 == 0) {
-                            val hp = 0.94f * (prevOutL + s - prevInL)
+                            val hp = hpfAlpha * (prevOutL + s - prevInL)
                             prevInL = s
                             prevOutL = hp
                             s = hp
                         } else {
-                            val hp = 0.94f * (prevOutR + s - prevInR)
+                            val hp = hpfAlpha * (prevOutR + s - prevInR)
                             prevInR = s
                             prevOutR = hp
                             s = hp
                         }
+                    }
+                    if (config.softClipLimiterEnabled) {
+                        s = applySoftLimiter(s)
                     }
                     val clamped = s.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                     shorts[i] = clamped
@@ -519,5 +527,20 @@ class AudioEngine(private val context: Context) {
                 track.release()
             }
         }.start()
+    }
+
+    companion object {
+        /**
+         * Broadcast soft-knee peak limiter above -3 dBFS (0.707 full-scale) to prevent harsh digital clipping.
+         */
+        fun applySoftLimiter(sample: Float): Float {
+            val maxAmp = 32767f
+            val knee = maxAmp * 0.707f
+            val absVal = kotlin.math.abs(sample)
+            if (absVal <= knee) return sample
+            val excess = (absVal - knee) / (maxAmp - knee)
+            val compressed = knee + (maxAmp - knee) * kotlin.math.tanh(excess.toDouble()).toFloat()
+            return if (sample >= 0f) compressed else -compressed
+        }
     }
 }

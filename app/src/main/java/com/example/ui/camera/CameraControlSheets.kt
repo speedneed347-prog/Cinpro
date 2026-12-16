@@ -23,6 +23,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -220,6 +222,34 @@ fun ManualDslrSheet(
                     onValueChange = { d -> onUpdateManual { it.copy(focusDistanceDiopters = d) } }
                 )
 
+                // Optical Hardware Focus Snaps (Infinity, Hyperfocal, Macro)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CinemaHardwareButton(
+                        label = "INF (0.0 D)",
+                        selected = manual.focusDistanceDiopters <= 0.05f,
+                        accentColor = OpticalCyan,
+                        onClick = { onUpdateManual { it.copy(focusDistanceDiopters = 0f) } }
+                    )
+                    if (profile.hyperfocalDistanceDiopters > 0f) {
+                        val hyp = profile.hyperfocalDistanceDiopters.coerceIn(0f, profile.minimumFocusDistanceDiopters.coerceAtLeast(0.1f))
+                        CinemaHardwareButton(
+                            label = "HYP (${String.format("%.2f D", hyp)})",
+                            selected = kotlin.math.abs(manual.focusDistanceDiopters - hyp) < 0.08f,
+                            accentColor = ScopeEmerald,
+                            onClick = { onUpdateManual { it.copy(focusDistanceDiopters = hyp) } }
+                        )
+                    }
+                    CinemaHardwareButton(
+                        label = "MACRO (${String.format("%.1f D", profile.minimumFocusDistanceDiopters)})",
+                        selected = kotlin.math.abs(manual.focusDistanceDiopters - profile.minimumFocusDistanceDiopters) < 0.1f,
+                        accentColor = CinemaAmber,
+                        onClick = { onUpdateManual { it.copy(focusDistanceDiopters = profile.minimumFocusDistanceDiopters) } }
+                    )
+                }
+
                 // Set Cue Points A / B / C
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -333,6 +363,13 @@ fun ManualDslrSheet(
                         onClick = { if (allowed) onUpdateManual { it.copy(whiteBalanceMode = wb) } }
                     )
                 }
+                CinemaHardwareButton(
+                    label = "AWB-L",
+                    selected = manual.awbLocked,
+                    enabled = profile?.supportsAwbLock == true && manual.whiteBalanceMode != WhiteBalanceMode.CUSTOM_KELVIN,
+                    accentColor = TallyCrimson,
+                    onClick = { onUpdateManual { it.copy(awbLocked = !it.awbLocked) } }
+                )
             }
             if (manual.whiteBalanceMode == WhiteBalanceMode.CUSTOM_KELVIN) {
                 CinemaVernierRuler(
@@ -428,6 +465,118 @@ fun ManualDslrSheet(
                     enabled = profile?.supportsDistortionCorrection == true || profile?.supportsColorCorrection == true,
                     onClick = { onUpdateManual { it.copy(distortionCorrectionEnabled = !it.distortionCorrectionEnabled) } }
                 )
+            }
+
+            HorizontalDivider(color = CinemaBorder)
+            SectionHeader("HARDWARE SENSOR & ISP PIPELINE", "${manual.toneCurveMode.label} • NR:${manual.noiseReductionMode.label}")
+
+            Text("Hardware Noise Reduction (HAL)", style = MaterialTheme.typography.labelSmall, color = SteelMuted)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                HardwareNoiseReductionMode.entries.forEach { nr ->
+                    val supported = profile?.supportedNoiseReductionModes?.contains(nr) == true
+                    CinemaHardwareButton(
+                        label = nr.label,
+                        selected = manual.noiseReductionMode == nr,
+                        enabled = supported,
+                        accentColor = OpticalCyan,
+                        onClick = { if (supported) onUpdateManual { it.copy(noiseReductionMode = nr) } }
+                    )
+                }
+            }
+
+            Text("Hardware Edge Sharpening", style = MaterialTheme.typography.labelSmall, color = SteelMuted)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                HardwareEdgeMode.entries.forEach { em ->
+                    val supported = profile?.supportedEdgeModes?.contains(em) == true
+                    CinemaHardwareButton(
+                        label = em.label,
+                        selected = manual.edgeMode == em,
+                        enabled = supported,
+                        accentColor = CinemaAmber,
+                        onClick = { if (supported) onUpdateManual { it.copy(edgeMode = em) } }
+                    )
+                }
+            }
+
+            Text("Sensor Gamma / Tone-Map Curve", style = MaterialTheme.typography.labelSmall, color = SteelMuted)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                HardwareToneCurveMode.entries.forEach { tc ->
+                    val supported = tc == HardwareToneCurveMode.STANDARD || profile?.supportsToneMapCurve == true
+                    CinemaHardwareButton(
+                        label = tc.label,
+                        selected = manual.toneCurveMode == tc,
+                        enabled = supported,
+                        accentColor = ScopeEmerald,
+                        onClick = { if (supported) onUpdateManual { it.copy(toneCurveMode = tc) } }
+                    )
+                }
+            }
+            if (profile?.supportsToneMapCurve == true) {
+                val curvePts = remember(manual.toneCurveMode, profile.maxTonemapCurvePoints) {
+                    ShutterPresets.generateToneMapCurvePairs(manual.toneCurveMode, profile.maxTonemapCurvePoints)
+                }
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFF06080C))
+                        .border(0.8.dp, CinemaBorder, RoundedCornerShape(6.dp))
+                        .padding(6.dp)
+                ) {
+                    // Linear reference diagonal
+                    drawLine(
+                        color = Color(0x33FFFFFF),
+                        start = Offset(0f, size.height),
+                        end = Offset(size.width, 0f),
+                        strokeWidth = 1f
+                    )
+                    if (curvePts.size >= 4) {
+                        val path = Path()
+                        var i = 0
+                        while (i + 1 < curvePts.size) {
+                            val px = curvePts[i].coerceIn(0f, 1f) * size.width
+                            val py = (1f - curvePts[i + 1].coerceIn(0f, 1f)) * size.height
+                            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                            i += 2
+                        }
+                        val curveColor = when (manual.toneCurveMode) {
+                            HardwareToneCurveMode.STANDARD -> OpticalCyan
+                            HardwareToneCurveMode.CINEMA_FLAT -> CinemaAmber
+                            HardwareToneCurveMode.LOG_C -> ScopeEmerald
+                        }
+                        drawPath(path = path, color = curveColor, style = Stroke(width = 2.5f))
+                    }
+                }
+            } else {
+                UnsupportedReasonBanner("Hardware TONEMAP_CURVE is locked to STANDARD sRGB by this camera HAL.")
+            }
+
+            if ((profile?.availableFocalLengths?.size ?: 0) > 1) {
+                SectionHeader("DISCRETE OPTICAL FOCAL LENGTH", "${manual.selectedFocalLengthMm ?: profile?.lens?.focalLengthMm ?: 0f} mm")
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    profile?.availableFocalLengths?.forEach { fl ->
+                        val activeFl = manual.selectedFocalLengthMm ?: profile.lens.focalLengthMm
+                        CinemaHardwareButton(
+                            label = "${fl}mm",
+                            selected = kotlin.math.abs(activeFl - fl) < 0.05f,
+                            accentColor = CinemaAmber,
+                            onClick = { onUpdateManual { it.copy(selectedFocalLengthMm = fl) } }
+                        )
+                    }
+                }
             }
         }
     }
@@ -1109,6 +1258,28 @@ fun AudioProSheet(
                     }
                 )
             )
+
+            CinemaHardwareSwitchRow(
+                title = "Broadcast Soft-Knee Limiter (-3 dBFS)",
+                subtitle = "Prevents digital hard-clipping distortion on sudden loud peaks.",
+                checked = ac.softClipLimiterEnabled,
+                accentColor = ScopeEmerald,
+                onCheckedChange = { on -> onUpdateAudio { it.copy(softClipLimiterEnabled = on) } }
+            )
+
+            if (ac.windNoiseReduction) {
+                SectionHeader("WIND HPF CUTOFF", "${ac.highPassCutoffHz} Hz")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(80, 100, 120).forEach { hz ->
+                        CinemaHardwareButton(
+                            label = "$hz Hz",
+                            selected = ac.highPassCutoffHz == hz,
+                            accentColor = CinemaAmber,
+                            onClick = { onUpdateAudio { it.copy(highPassCutoffHz = hz) } }
+                        )
+                    }
+                }
+            }
 
             CinemaHardwareButton(
                 label = "PLAY 1 kHz (-12 dBFS) CALIBRATION TONE",

@@ -217,7 +217,12 @@ class CameraSessionController(
                 val recorder = videoEngine.buildRecorder(videoConfig, useCodecCapabilitiesFallback = false)
                 val vcBuilder = VideoCapture.Builder(recorder)
                 if (videoConfig.hdrEnabled && profile.supports10Bit) {
-                    vcBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)
+                    val dr = if (colorGrading.colorSpace == ColorSpaceTarget.HDR10) {
+                        DynamicRange.HDR10_10_BIT
+                    } else {
+                        DynamicRange.HLG_10_BIT
+                    }
+                    vcBuilder.setDynamicRange(dr)
                 }
                 if (videoConfig.targetFps in listOf(24, 25, 30, 48, 50, 60)) {
                     vcBuilder.setTargetFrameRate(Range(videoConfig.targetFps, videoConfig.targetFps))

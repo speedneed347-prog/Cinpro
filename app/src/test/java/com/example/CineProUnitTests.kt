@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.ai.OnDeviceAiAnalyzer
+import com.example.audio.AudioEngine
 import com.example.camera2.Camera2ControlApplier
 import com.example.cameracore.*
 import com.example.data.DefaultPresetsSeed
@@ -243,6 +244,7 @@ class CineProUnitTests {
         assertTrue(report.any { it.feature.contains("Manual ISO") && it.status == VerificationStatus.SUPPORTED })
         assertTrue(report.any { it.feature.contains("Optional Team Cloud Sync") && it.status == VerificationStatus.NOT_TESTED })
         assertTrue(report.any { it.feature.contains("Smart Object Lock") && it.detail.contains("no mechanical gimbal") })
+        assertTrue(report.any { it.category == "Sensor & ISP" && it.feature.contains("Hardware Noise Reduction") })
     }
 
     @Test
@@ -373,5 +375,45 @@ class CineProUnitTests {
 
         val slate = SlateConfig(cameraId = "B-CAM", scene = "14C", take = 3)
         assertEquals("B-CAM • SC 14C • TK 03", slate.formattedTag)
+    }
+
+    @Test
+    fun `ShutterPresets generateToneMapCurvePairs produces monotonic curves in 0 to 1 range`() {
+        HardwareToneCurveMode.entries.forEach { mode ->
+            val pts = ShutterPresets.generateToneMapCurvePairs(mode, pointCount = 16)
+            assertEquals(32, pts.size)
+            assertEquals(0f, pts[0], 0.001f)
+            assertEquals(1f, pts[pts.size - 2], 0.001f)
+            assertEquals(1f, pts[pts.size - 1], 0.001f)
+            var prevOut = -1f
+            var i = 0
+            while (i + 1 < pts.size) {
+                val x = pts[i]
+                val y = pts[i + 1]
+                assertTrue(x in 0f..1f)
+                assertTrue(y in 0f..1f)
+                assertTrue("Output decreased for $mode at idx=$i", y >= prevOut)
+                prevOut = y
+                i += 2
+            }
+        }
+        val logPts = ShutterPresets.generateToneMapCurvePairs(HardwareToneCurveMode.LOG_C, 16)
+        assertTrue(logPts[1] > 0.04f) // Lifted black pedestal for Log curve
+    }
+
+    @Test
+    fun `AudioEngine applySoftLimiter preserves quiet signal and prevents digital clipping`() {
+        val clean = 10_000f
+        assertEquals(clean, AudioEngine.applySoftLimiter(clean), 0.01f)
+        assertEquals(-clean, AudioEngine.applySoftLimiter(-clean), 0.01f)
+
+        val hotPeak = 45_000f
+        val limitedPos = AudioEngine.applySoftLimiter(hotPeak)
+        assertTrue(limitedPos < 32_767f)
+        assertTrue(limitedPos > 23_000f)
+
+        val limitedNeg = AudioEngine.applySoftLimiter(-hotPeak)
+        assertTrue(limitedNeg > -32_767f)
+        assertTrue(limitedNeg < -23_000f)
     }
 }

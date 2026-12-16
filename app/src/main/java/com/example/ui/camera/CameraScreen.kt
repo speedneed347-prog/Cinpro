@@ -788,6 +788,46 @@ private fun TopStatusHudBar(
                 style = MaterialTheme.typography.labelSmall,
                 color = if (t.batteryPercent <= 15) TallyCrimson else ScopeEmerald
             )
+            if (state.manualSettings.awbLocked) {
+                Text(
+                    text = "AWB-L",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TallyCrimson,
+                    modifier = Modifier
+                        .background(TallyCrimsonContainer, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
+            if (state.manualSettings.noiseReductionMode != HardwareNoiseReductionMode.AUTO) {
+                Text(
+                    text = "NR:${state.manualSettings.noiseReductionMode.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = OpticalCyan,
+                    modifier = Modifier
+                        .background(Color(0xFF141A26), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
+            if (state.manualSettings.edgeMode != HardwareEdgeMode.AUTO) {
+                Text(
+                    text = "EDGE:${state.manualSettings.edgeMode.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CinemaAmber,
+                    modifier = Modifier
+                        .background(Color(0xFF141A26), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
+            if (state.manualSettings.toneCurveMode != HardwareToneCurveMode.STANDARD) {
+                Text(
+                    text = state.manualSettings.toneCurveMode.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ScopeEmerald,
+                    modifier = Modifier
+                        .background(Color(0xFF141A26), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
             if (state.videoConfig.proxyRecordingEnabled) {
                 Text(
                     text = "PXY",

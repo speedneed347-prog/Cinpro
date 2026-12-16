@@ -162,6 +162,18 @@ class HardwareCapabilityRegistry(
                 )
                 add(
                     FeatureVerificationEntry(
+                        category = "Sensor & ISP",
+                        feature = "Hardware Noise Reduction, Edge & Tonemap",
+                        status = if (profile.supportsToneMapCurve || profile.supportedEdgeModes.contains(HardwareEdgeMode.OFF)) {
+                            VerificationStatus.SUPPORTED
+                        } else {
+                            VerificationStatus.LIMITED
+                        },
+                        detail = "NR modes: ${profile.supportedNoiseReductionModes.joinToString { it.label }} • Edge: ${profile.supportedEdgeModes.joinToString { it.label }} • Tonemap Curve: ${if (profile.supportsToneMapCurve) "${profile.maxTonemapCurvePoints} pts" else "Standard"} • AWB Lock: ${if (profile.supportsAwbLock) "Yes" else "No"}"
+                    )
+                )
+                add(
+                    FeatureVerificationEntry(
                         category = "Photo Pipeline",
                         feature = "RAW DNG Capture",
                         status = if (profile.supportsRawDng) VerificationStatus.SUPPORTED else VerificationStatus.UNSUPPORTED,

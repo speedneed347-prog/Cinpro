@@ -139,6 +139,27 @@ enum class FlashControlMode(val label: String) {
     TORCH("Torch")
 }
 
+enum class HardwareNoiseReductionMode(val label: String) {
+    AUTO("Auto"),
+    OFF("Off"),
+    MINIMAL("Minimal"),
+    FAST("Fast"),
+    HIGH_QUALITY("HQ")
+}
+
+enum class HardwareEdgeMode(val label: String) {
+    AUTO("Auto"),
+    OFF("Off"),
+    FAST("Fast"),
+    HIGH_QUALITY("HQ")
+}
+
+enum class HardwareToneCurveMode(val label: String) {
+    STANDARD("Rec.709 Std"),
+    CINEMA_FLAT("Cinema Flat"),
+    LOG_C("Log-C Curve")
+}
+
 enum class GridOverlayType(val label: String) {
     NONE("None"),
     RULE_OF_THIRDS("Rule of Thirds"),
@@ -397,7 +418,12 @@ data class CameraHardwareProfile(
     val supportsDistortionCorrection: Boolean = false,
     val supportsColorCorrection: Boolean = false,
     val supportedAntibandingModes: List<FlickerControlMode> = listOf(FlickerControlMode.AUTO, FlickerControlMode.HZ_50, FlickerControlMode.HZ_60),
-    val unsupportedReasons: Map<String, String>
+    val supportedNoiseReductionModes: List<HardwareNoiseReductionMode> = listOf(HardwareNoiseReductionMode.AUTO, HardwareNoiseReductionMode.FAST),
+    val supportedEdgeModes: List<HardwareEdgeMode> = listOf(HardwareEdgeMode.AUTO, HardwareEdgeMode.FAST),
+    val supportsToneMapCurve: Boolean = false,
+    val maxTonemapCurvePoints: Int = 16,
+    val supportsAwbLock: Boolean = false,
+    val unsupportedReasons: Map<String, String> = emptyMap()
 ) {
     val minIso: Int get() = isoRange?.first ?: 100
     val maxIso: Int get() = isoRange?.last ?: 3200
@@ -418,6 +444,7 @@ data class ManualCameraSettings(
     val rackFocusDurationMs: Long = 1200L,
     val focusLocked: Boolean = false,
     val aeLocked: Boolean = false,
+    val awbLocked: Boolean = false,
     val lensLocked: Boolean = false,
     val exposureCompensationSteps: Int = 0,
     val meteringMode: MeteringMode = MeteringMode.MATRIX,
@@ -426,6 +453,10 @@ data class ManualCameraSettings(
     val tintShift: Int = 0,
     val flickerMode: FlickerControlMode = FlickerControlMode.AUTO,
     val distortionCorrectionEnabled: Boolean = true,
+    val noiseReductionMode: HardwareNoiseReductionMode = HardwareNoiseReductionMode.AUTO,
+    val edgeMode: HardwareEdgeMode = HardwareEdgeMode.AUTO,
+    val toneCurveMode: HardwareToneCurveMode = HardwareToneCurveMode.STANDARD,
+    val selectedFocalLengthMm: Float? = null,
     val stabilizationMode: StabilizationMode = StabilizationMode.EIS,
     val flashMode: FlashControlMode = FlashControlMode.OFF,
     val zoomRatio: Float = 1.0f
@@ -554,7 +585,9 @@ data class AudioConfig(
     val gainMultiplier: Float = 1.0f,
     val stereoEnabled: Boolean = true,
     val windNoiseReduction: Boolean = false,
+    val highPassCutoffHz: Int = 100,
     val noiseSuppression: Boolean = true,
+    val softClipLimiterEnabled: Boolean = true,
     val headphoneMonitoring: Boolean = false
 )
 
@@ -673,5 +706,42 @@ object ShutterPresets {
             mins > 0 -> String.format("%dm %02ds", mins, secs)
             else -> String.format("%ds", secs)
         }
+    }
+
+    /**
+     * Generates interleaved (P_in, P_out) points for Camera2 TonemapCurve.
+     * Enforces strictly monotonic non-decreasing values in [0f, 1f].
+     */
+    fun generateToneMapCurvePairs(mode: HardwareToneCurveMode, pointCount: Int = 16): FloatArray {
+        val count = pointCount.coerceIn(4, 64)
+        val out = FloatArray(count * 2)
+        var prevY = 0f
+        for (i in 0 until count) {
+            val x = i.toFloat() / (count - 1).toFloat()
+            val rawY = when (mode) {
+                HardwareToneCurveMode.STANDARD -> {
+                    if (x < 0.018f) x * 4.5f else (1.099f * Math.pow(x.toDouble(), 0.45).toFloat() - 0.099f)
+                }
+                HardwareToneCurveMode.CINEMA_FLAT -> {
+                    if (i == count - 1) {
+                        1.0f
+                    } else {
+                        val lifted = 0.04f + x * 0.94f
+                        val sCurve = lifted - 0.04f * kotlin.math.sin(x * Math.PI * 2.0).toFloat()
+                        sCurve.coerceIn(0f, 1f)
+                    }
+                }
+                HardwareToneCurveMode.LOG_C -> {
+                    val k = 14.0
+                    val logNorm = (kotlin.math.ln(1.0 + k * x) / kotlin.math.ln(1.0 + k)).toFloat()
+                    (0.05f + 0.95f * logNorm).coerceIn(0f, 1f)
+                }
+            }
+            val safeY = maxOf(prevY, rawY).coerceIn(0f, 1f)
+            prevY = safeY
+            out[i * 2] = x.coerceIn(0f, 1f)
+            out[i * 2 + 1] = safeY
+        }
+        return out
     }
 }

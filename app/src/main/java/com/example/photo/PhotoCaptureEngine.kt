@@ -27,6 +27,14 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 
+data class PhotoCinemaMetadata(
+    val iso: Int? = null,
+    val exposureTimeNs: Long? = null,
+    val aperture: Float? = null,
+    val focalLengthMm: Float? = null,
+    val slateTag: String? = null
+)
+
 data class PhotoCaptureResult(
     val uris: List<Uri>,
     val formatLabel: String,
@@ -41,6 +49,7 @@ class PhotoCaptureEngine(private val context: Context) {
         config: PhotoConfig,
         rawSupported: Boolean,
         heicSupported: Boolean,
+        cinemaMeta: PhotoCinemaMetadata? = null,
         onCountdownTick: (Int) -> Unit = {},
         onBurstProgress: (Int, Int) -> Unit = { _, _ -> }
     ): PhotoCaptureResult {
@@ -67,30 +76,30 @@ class PhotoCaptureEngine(private val context: Context) {
             if (count > 1) onBurstProgress(i, count)
             when (effectiveFormat) {
                 PhotoFormat.RAW_DNG -> {
-                    val res = takeSingleToMediaStore(imageCapture, executor, isRaw = true, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "")
+                    val res = takeSingleToMediaStore(imageCapture, executor, isRaw = true, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "", cinemaMeta = cinemaMeta)
                     res.fold(
                         onSuccess = { savedUris.add(it) },
                         onFailure = { lastError = it.message }
                     )
                 }
                 PhotoFormat.RAW_PLUS_JPEG -> {
-                    val rawRes = takeSingleToMediaStore(imageCapture, executor, isRaw = true, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "")
+                    val rawRes = takeSingleToMediaStore(imageCapture, executor, isRaw = true, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "", cinemaMeta = cinemaMeta)
                     rawRes.onSuccess { savedUris.add(it) }
-                    val jpgRes = takeSingleToMediaStore(imageCapture, executor, isRaw = false, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "")
+                    val jpgRes = takeSingleToMediaStore(imageCapture, executor, isRaw = false, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "", cinemaMeta = cinemaMeta)
                     jpgRes.fold(
                         onSuccess = { savedUris.add(it) },
                         onFailure = { lastError = it.message }
                     )
                 }
                 PhotoFormat.HEIC -> {
-                    val res = takeSingleToMediaStore(imageCapture, executor, isRaw = false, isHeic = true, indexSuffix = if (count > 1) "_B$i" else "")
+                    val res = takeSingleToMediaStore(imageCapture, executor, isRaw = false, isHeic = true, indexSuffix = if (count > 1) "_B$i" else "", cinemaMeta = cinemaMeta)
                     res.fold(
                         onSuccess = { savedUris.add(it) },
                         onFailure = { lastError = it.message }
                     )
                 }
                 PhotoFormat.JPEG -> {
-                    val res = takeSingleToMediaStore(imageCapture, executor, isRaw = false, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "")
+                    val res = takeSingleToMediaStore(imageCapture, executor, isRaw = false, isHeic = false, indexSuffix = if (count > 1) "_B$i" else "", cinemaMeta = cinemaMeta)
                     res.fold(
                         onSuccess = { savedUris.add(it) },
                         onFailure = { lastError = it.message }
@@ -341,7 +350,8 @@ class PhotoCaptureEngine(private val context: Context) {
         executor: Executor,
         isRaw: Boolean,
         isHeic: Boolean,
-        indexSuffix: String
+        indexSuffix: String,
+        cinemaMeta: PhotoCinemaMetadata?
     ): Result<Uri> = suspendCancellableCoroutine { cont ->
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val (ext, mime) = when {
@@ -370,7 +380,7 @@ class PhotoCaptureEngine(private val context: Context) {
                     val savedUri = outputFileResults.savedUri
                     if (savedUri != null) {
                         if (!isRaw) {
-                            tagSoftwareExif(savedUri)
+                            tagSoftwareExif(savedUri, cinemaMeta)
                         }
                         if (cont.isActive) cont.resume(Result.success(savedUri))
                     } else {
@@ -385,11 +395,26 @@ class PhotoCaptureEngine(private val context: Context) {
         )
     }
 
-    private fun tagSoftwareExif(uri: Uri) {
+    private fun tagSoftwareExif(uri: Uri, meta: PhotoCinemaMetadata?) {
         try {
             context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
                 exif.setAttribute(ExifInterface.TAG_SOFTWARE, "CinePro Cinema Camera")
+                meta?.iso?.let { exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, it.toString()) }
+                meta?.exposureTimeNs?.let { ns ->
+                    val sec = ns.toDouble() / 1_000_000_000.0
+                    exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.6f", sec))
+                }
+                meta?.aperture?.let { ap ->
+                    exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", ap))
+                }
+                meta?.focalLengthMm?.let { fl ->
+                    val num = (fl * 100).toInt().coerceAtLeast(1)
+                    exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/100")
+                }
+                meta?.slateTag?.takeIf { it.isNotBlank() }?.let { tag ->
+                    exif.setAttribute(ExifInterface.TAG_USER_COMMENT, "CinePro Slate: $tag")
+                }
                 exif.saveAttributes()
             }
         } catch (_: Exception) {

@@ -271,7 +271,7 @@ fun ViewfinderMonitoringOverlay(
         ) {
             if (monitoringConfig.spotMeterEnabled) {
                 Text(
-                    text = "SPOT ${frameData.spotIre.toInt()} IRE • AVG ${frameData.averageLumaIre.toInt()} IRE",
+                    text = "SPOT ${frameData.spotIre.toInt()} IRE • R:${frameData.spotRedPct.toInt()} G:${frameData.spotGreenPct.toInt()} B:${frameData.spotBluePct.toInt()} • AVG ${frameData.averageLumaIre.toInt()}",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (frameData.spotIre > 92f) TallyCrimson else OpticalCyan,
                     modifier = Modifier

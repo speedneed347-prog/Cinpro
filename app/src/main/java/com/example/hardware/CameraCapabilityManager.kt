@@ -248,6 +248,28 @@ class CameraCapabilityManager(private val context: Context) {
             if (antibandingRaw.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF)) add(FlickerControlMode.OFF)
         }.ifEmpty { listOf(FlickerControlMode.AUTO) }
 
+        val nrRaw = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet() ?: emptySet()
+        val supportedNrModes = buildList {
+            add(HardwareNoiseReductionMode.AUTO)
+            if (nrRaw.contains(CameraMetadata.NOISE_REDUCTION_MODE_OFF)) add(HardwareNoiseReductionMode.OFF)
+            if (nrRaw.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)) add(HardwareNoiseReductionMode.MINIMAL)
+            if (nrRaw.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) add(HardwareNoiseReductionMode.FAST)
+            if (nrRaw.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) add(HardwareNoiseReductionMode.HIGH_QUALITY)
+        }
+
+        val edgeRaw = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toSet() ?: emptySet()
+        val supportedEdgeModes = buildList {
+            add(HardwareEdgeMode.AUTO)
+            if (edgeRaw.contains(CameraMetadata.EDGE_MODE_OFF)) add(HardwareEdgeMode.OFF)
+            if (edgeRaw.contains(CameraMetadata.EDGE_MODE_FAST)) add(HardwareEdgeMode.FAST)
+            if (edgeRaw.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) add(HardwareEdgeMode.HIGH_QUALITY)
+        }
+
+        val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.toSet() ?: emptySet()
+        val supportsToneMapCurve = tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+        val maxTonemapPoints = (chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 16).coerceIn(8, 64)
+        val supportsAwbLock = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+
         val isoRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val isoRange = if (supportsManualSensor && isoRangeObj != null) {
             isoRangeObj.lower..isoRangeObj.upper
@@ -487,6 +509,11 @@ class CameraCapabilityManager(private val context: Context) {
             supportsDistortionCorrection = supportsDistortionCorrection,
             supportsColorCorrection = supportsColorCorrection,
             supportedAntibandingModes = supportedAntibanding,
+            supportedNoiseReductionModes = supportedNrModes,
+            supportedEdgeModes = supportedEdgeModes,
+            supportsToneMapCurve = supportsToneMapCurve,
+            maxTonemapCurvePoints = maxTonemapPoints,
+            supportsAwbLock = supportsAwbLock,
             unsupportedReasons = unsupportedReasons
         )
     }

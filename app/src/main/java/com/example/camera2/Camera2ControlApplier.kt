@@ -11,6 +11,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
+import android.hardware.camera2.params.TonemapCurve
 import android.os.Build
 import android.util.Range
 import android.util.Rational
@@ -258,11 +259,19 @@ object Camera2ControlApplier {
                 WhiteBalanceMode.CUSTOM_KELVIN -> CameraMetadata.CONTROL_AWB_MODE_AUTO
             }
             optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awbMode)
+            if (profile.supportsAwbLock) {
+                optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, settings.awbLocked)
+            }
         }
 
-        // 4. Physical Aperture (only if hardware exposes multiple apertures)
+        // 4. Physical Aperture & Optical Focal Length (when hardware exposes discrete steps)
         if (!profile.isFixedAperture && settings.aperture != null && profile.availableApertures.contains(settings.aperture)) {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_APERTURE, settings.aperture)
+        }
+        if (profile.availableFocalLengths.size > 1 && settings.selectedFocalLengthMm != null &&
+            profile.availableFocalLengths.contains(settings.selectedFocalLengthMm)
+        ) {
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_FOCAL_LENGTH, settings.selectedFocalLengthMm)
         }
 
         // 5. Stabilization (OIS / EIS) + Optical Distortion / Aberration Correction
@@ -336,11 +345,46 @@ object Camera2ControlApplier {
             )
         }
 
-        // 6. Flat / Log-style Tone Curve only when hardware supports Log profile
-        if (logProfileEnabled && profile.supportsLogProfile) {
+        // 6. Hardware Noise Reduction & Edge Sharpening ISP Controls
+        if (settings.noiseReductionMode != HardwareNoiseReductionMode.AUTO &&
+            profile.supportedNoiseReductionModes.contains(settings.noiseReductionMode)
+        ) {
+            val nrVal = when (settings.noiseReductionMode) {
+                HardwareNoiseReductionMode.AUTO -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
+                HardwareNoiseReductionMode.OFF -> CameraMetadata.NOISE_REDUCTION_MODE_OFF
+                HardwareNoiseReductionMode.MINIMAL -> CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+                HardwareNoiseReductionMode.FAST -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
+                HardwareNoiseReductionMode.HIGH_QUALITY -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            }
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrVal)
+        }
+        if (settings.edgeMode != HardwareEdgeMode.AUTO &&
+            profile.supportedEdgeModes.contains(settings.edgeMode)
+        ) {
+            val edgeVal = when (settings.edgeMode) {
+                HardwareEdgeMode.AUTO -> CameraMetadata.EDGE_MODE_FAST
+                HardwareEdgeMode.OFF -> CameraMetadata.EDGE_MODE_OFF
+                HardwareEdgeMode.FAST -> CameraMetadata.EDGE_MODE_FAST
+                HardwareEdgeMode.HIGH_QUALITY -> CameraMetadata.EDGE_MODE_HIGH_QUALITY
+            }
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeVal)
+        }
+
+        // 7. Hardware Sensor Tonemap Curve (Cinema Flat / Log-C / Standard)
+        val effectiveCurve = if (logProfileEnabled && settings.toneCurveMode == HardwareToneCurveMode.STANDARD) {
+            HardwareToneCurveMode.LOG_C
+        } else {
+            settings.toneCurveMode
+        }
+        if (effectiveCurve != HardwareToneCurveMode.STANDARD && profile.supportsToneMapCurve) {
+            val pts = ShutterPresets.generateToneMapCurvePairs(effectiveCurve, profile.maxTonemapCurvePoints)
             optionsBuilder.setCaptureRequestOption(
                 CaptureRequest.TONEMAP_MODE,
                 CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE
+            )
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.TONEMAP_CURVE,
+                TonemapCurve(pts, pts, pts)
             )
         }
 
