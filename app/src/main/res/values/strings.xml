@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">CinePro</string>
+    <string name="app_subtitle">Professional Cinema &amp; DSLR Camera</string>
+    <string name="mode_simple">Simple</string>
+    <string name="mode_pro">Pro Cinema</string>
+    <string name="perm_camera_title">Camera Access Required</string>
+    <string name="perm_camera_rationale">CinePro requires direct camera hardware access to stream live sensor frames, inspect hardware capabilities, and capture RAW/JPEG photos and cinema video.</string>
+    <string name="perm_mic_rationale">Microphone access is requested only when recording video with audio, audio-only sessions, or monitoring live dBFS meters.</string>
+    <string name="grant_permission">Grant Access</string>
+    <string name="open_settings">Open App Settings</string>
+</resources>
