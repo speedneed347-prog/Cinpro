@@ -356,4 +356,22 @@ class CineProUnitTests {
         val (x2, _, _) = DeviceTelemetryMonitor.stepGyroHighPass(x1, y1, r1, 0f, 0f, 0f, 0.02f)
         assertTrue(abs(x2) < abs(x1))
     }
+
+    @Test
+    fun `ShutterPresets calculates shutter angle, remaining storage time, and slate formatting`() {
+        val angle180 = ShutterPresets.calculateShutterAngleDeg(20_833_333L, 24)
+        assertNotNull(angle180)
+        assertEquals(180f, angle180!!, 1.5f)
+        assertNull(ShutterPresets.calculateShutterAngleDeg(null, 24))
+
+        val twoGb = 2L * 1024L * 1024L * 1024L
+        val remSec = ShutterPresets.estimateRemainingRecordSeconds(twoGb, bitrateMbps = 80)
+        assertTrue(remSec > 180L)
+        assertTrue(ShutterPresets.formatRemainingTime(remSec).contains("m"))
+        assertEquals("0m", ShutterPresets.formatRemainingTime(0L))
+        assertEquals("1h 05m", ShutterPresets.formatRemainingTime(3900L))
+
+        val slate = SlateConfig(cameraId = "B-CAM", scene = "14C", take = 3)
+        assertEquals("B-CAM • SC 14C • TK 03", slate.formattedTag)
+    }
 }

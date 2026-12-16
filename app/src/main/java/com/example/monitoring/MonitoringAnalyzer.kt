@@ -31,6 +31,10 @@ data class MonitoringFrameData(
     val highlightClippedPct: Float = 0f,
     val shadowClippedPct: Float = 0f,
     val averageLumaIre: Float = 50f,
+    val spotIre: Float = 50f,
+    val spotRedPct: Float = 50f,
+    val spotGreenPct: Float = 50f,
+    val spotBluePct: Float = 50f,
     val overlayBitmap: Bitmap? = null,
     val portraitBlurBitmap: Bitmap? = null
 )
@@ -130,6 +134,11 @@ class MonitoringAnalyzer(
             var highClip = 0
             var lowClip = 0
             var lumaSum = 0L
+            var spotSamples = 0
+            var spotLumaSum = 0L
+            var spotRSum = 0L
+            var spotGSum = 0L
+            var spotBSum = 0L
 
             val needsOverlay = cfg.zebraEnabled || cfg.falseColorEnabled || cfg.focusPeakingEnabled
             val overlayPixels = if (needsOverlay) IntArray(gridW * gridH) else null
@@ -161,6 +170,13 @@ class MonitoringAnalyzer(
 
                     lumaSum += yVal
                     totalSamples++
+                    if (abs(gx - gridW / 2) <= 4 && abs(gy - gridH / 2) <= 4) {
+                        spotLumaSum += yVal
+                        spotRSum += r
+                        spotGSum += g
+                        spotBSum += b
+                        spotSamples++
+                    }
                     if (yVal >= 250) highClip++
                     if (yVal <= 5) lowClip++
 
@@ -211,15 +227,16 @@ class MonitoringAnalyzer(
             // Focus peaking edge pass (Sobel-like 3x3 gradient on lumaGrid)
             if (overlayPixels != null && cfg.focusPeakingEnabled) {
                 val peakColor = cfg.focusPeakingColor.argb.toInt()
+                val threshold = cfg.focusPeakingThreshold.coerceIn(18, 90)
                 for (y in 1 until gridH - 1) {
                     for (x in 1 until gridW - 1) {
                         val idx = y * gridW + x
                         val gxGrad = abs(lumaGrid[idx + 1] - lumaGrid[idx - 1])
                         val gyGrad = abs(lumaGrid[idx + gridW] - lumaGrid[idx - gridW])
                         val mag = gxGrad + gyGrad
-                        if (mag > 44) {
+                        if (mag > threshold) {
                             overlayPixels[idx] = Color.argb(
-                                210,
+                                215,
                                 Color.red(peakColor),
                                 Color.green(peakColor),
                                 Color.blue(peakColor)
@@ -239,6 +256,7 @@ class MonitoringAnalyzer(
             } else null
 
             val total = totalSamples.coerceAtLeast(1).toFloat()
+            val spotDiv = spotSamples.coerceAtLeast(1).toFloat()
             val published = MonitoringFrameData(
                 width = gridW,
                 height = gridH,
@@ -255,6 +273,10 @@ class MonitoringAnalyzer(
                 highlightClippedPct = (highClip / total) * 100f,
                 shadowClippedPct = (lowClip / total) * 100f,
                 averageLumaIre = ((lumaSum / total) / 255f) * 100f,
+                spotIre = ((spotLumaSum / spotDiv) / 255f) * 100f,
+                spotRedPct = ((spotRSum / spotDiv) / 255f) * 100f,
+                spotGreenPct = ((spotGSum / spotDiv) / 255f) * 100f,
+                spotBluePct = ((spotBSum / spotDiv) / 255f) * 100f,
                 overlayBitmap = overlayBitmap,
                 portraitBlurBitmap = portraitBitmap
             )

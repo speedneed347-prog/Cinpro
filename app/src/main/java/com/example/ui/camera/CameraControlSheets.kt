@@ -3,11 +3,13 @@ package com.example.ui.camera
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -16,10 +18,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.CameraUiState
 import com.example.cameracore.*
@@ -29,6 +34,7 @@ import com.example.remote.RemoteCameraEngine
 import com.example.remote.RemoteSessionUiState
 import com.example.streaming.RtmpStreamState
 import com.example.streaming.RtmpStreamStatus
+import com.example.ui.components.*
 import com.example.ui.theme.*
 import kotlin.math.roundToInt
 
@@ -43,7 +49,8 @@ enum class ActiveControlSheet {
     PRESETS,
     STREAM_REMOTE,
     AI_ASSIST,
-    SMART_TRACKING
+    SMART_TRACKING,
+    SLATE_PROD
 }
 
 @Composable
@@ -52,42 +59,53 @@ fun ManualDslrSheet(
     onUpdateManual: ((ManualCameraSettings) -> ManualCameraSettings) -> Unit,
     onUpdateMonitoring: ((MonitoringConfig) -> MonitoringConfig) -> Unit,
     onRunRackFocus: (Boolean) -> Unit,
+    onRunRackFocusCue: (Char) -> Unit,
     onClose: () -> Unit
 ) {
     val profile = state.activeProfile
     val manual = state.manualSettings
 
-    ControlSheetContainer(title = "Manual DSLR & Cinema Controls", onClose = onClose) {
+    ControlSheetContainer(title = "EXPOSURE, OPTICS & FOCUS CONSOLE", onClose = onClose) {
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Shutter Speed & Shutter Angle
-            SectionHeader("Shutter Speed", ShutterPresets.formatShutter(manual.shutterSpeedNs))
+            // Shutter Speed & Cinema Angle
+            val equivAngle = ShutterPresets.calculateShutterAngleDeg(
+                manual.shutterSpeedNs ?: state.telemetry.currentShutterNs,
+                state.videoConfig.targetFps
+            )
+            val shutterLabel = if (equivAngle != null) {
+                "${ShutterPresets.formatShutter(manual.shutterSpeedNs)} (${String.format("%.1f°", equivAngle)})"
+            } else {
+                ShutterPresets.formatShutter(manual.shutterSpeedNs)
+            }
+            SectionHeader("SHUTTER SPEED / ANGLE", shutterLabel)
             if (profile?.supportsManualSensor == true) {
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = "AUTO",
                         selected = manual.shutterSpeedNs == null && manual.shutterAngleDeg == null,
-                        onClick = { onUpdateManual { it.copy(shutterSpeedNs = null, shutterAngleDeg = null) } },
-                        label = { Text("AUTO") }
+                        accentColor = OpticalCyan,
+                        onClick = { onUpdateManual { it.copy(shutterSpeedNs = null, shutterAngleDeg = null) } }
                     )
                     ShutterPresets.standardShutterNs.forEach { (label, ns) ->
                         val supported = ns in profile.minExposureNs..profile.maxExposureNs
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = label,
                             selected = manual.shutterSpeedNs == ns && manual.shutterAngleDeg == null,
-                            onClick = { if (supported) onUpdateManual { it.copy(shutterSpeedNs = ns, shutterAngleDeg = null) } },
                             enabled = supported,
-                            label = { Text(label) }
+                            onClick = { if (supported) onUpdateManual { it.copy(shutterSpeedNs = ns, shutterAngleDeg = null) } }
                         )
                     }
                 }
 
                 SectionHeader(
-                    "Cinema Shutter Angle (${state.videoConfig.targetFps}fps)",
-                    manual.shutterAngleDeg?.let { "${it}°" } ?: "Manual Speed"
+                    "CINEMA SHUTTER ANGLE (${state.videoConfig.targetFps} FPS)",
+                    manual.shutterAngleDeg?.let { "${it}°" } ?: "SPEED LOCK"
                 )
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -96,15 +114,15 @@ fun ManualDslrSheet(
                     ShutterPresets.standardShutterAngles.forEach { angle ->
                         val ns = ShutterPresets.shutterNsFromAngle(angle, state.videoConfig.targetFps)
                         val supported = ns in profile.minExposureNs..profile.maxExposureNs
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = "${angle}°",
                             selected = manual.shutterAngleDeg == angle,
+                            enabled = supported,
                             onClick = {
                                 if (supported) {
                                     onUpdateManual { it.copy(shutterAngleDeg = angle, shutterSpeedNs = ns) }
                                 }
-                            },
-                            enabled = supported,
-                            label = { Text("${angle}°") }
+                            }
                         )
                     }
                 }
@@ -112,22 +130,32 @@ fun ManualDslrSheet(
                 UnsupportedReasonBanner(profile?.unsupportedReasons?.get("Manual Shutter") ?: "Manual shutter unsupported by device HAL.")
             }
 
-            // ISO
+            // ISO Sensitivity with Vernier Wheel
             val isoText = manual.iso?.let { "ISO $it" } ?: "AUTO (${state.telemetry.currentIso ?: "--"})"
-            SectionHeader("ISO Sensitivity", isoText)
+            SectionHeader("ISO GAIN", isoText)
             if (profile?.supportsManualSensor == true && profile.isoRange != null) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CinemaHardwareButton(
+                        label = "AUTO",
                         selected = manual.iso == null,
-                        onClick = { onUpdateManual { it.copy(iso = null) } },
-                        label = { Text("AUTO") }
+                        accentColor = OpticalCyan,
+                        onClick = { onUpdateManual { it.copy(iso = null) } }
                     )
-                    Slider(
-                        value = (manual.iso ?: profile.minIso).toFloat(),
-                        onValueChange = { val iso = it.roundToInt(); onUpdateManual { m -> m.copy(iso = iso) } },
-                        valueRange = profile.minIso.toFloat()..profile.maxIso.toFloat(),
-                        modifier = Modifier.weight(1f)
-                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        CinemaVernierRuler(
+                            label = "MANUAL ISO WHEEL",
+                            displayValue = "${manual.iso ?: profile.minIso}",
+                            value = (manual.iso ?: profile.minIso).toFloat(),
+                            valueRange = profile.minIso.toFloat()..profile.maxIso.toFloat(),
+                            onValueChange = { v ->
+                                val iso = v.roundToInt()
+                                onUpdateManual { m -> m.copy(iso = iso) }
+                            }
+                        )
+                    }
                 }
             } else {
                 UnsupportedReasonBanner(profile?.unsupportedReasons?.get("Manual ISO") ?: "Manual ISO unsupported.")
@@ -135,112 +163,161 @@ fun ManualDslrSheet(
 
             // Physical Aperture
             val apVal = manual.aperture ?: profile?.lens?.maxAperture ?: 1.8f
-            SectionHeader("Aperture", "f/$apVal")
+            SectionHeader("IRIS / APERTURE", "f/$apVal")
             if (profile != null && !profile.isFixedAperture) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     profile.availableApertures.forEach { ap ->
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = "f/$ap",
                             selected = manual.aperture == ap,
-                            onClick = { onUpdateManual { it.copy(aperture = ap) } },
-                            label = { Text("f/$ap") }
+                            onClick = { onUpdateManual { it.copy(aperture = ap) } }
                         )
                     }
                 }
             } else {
                 Text(
-                    text = "Fixed physical aperture f/${profile?.lens?.maxAperture ?: 1.8f}. Smartphone lenses without a mechanical iris cannot physically vary f-stop.",
+                    text = "Fixed optical iris f/${profile?.lens?.maxAperture ?: 1.8f} — mechanical aperture blade not present on this lens.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SteelMuted
                 )
             }
 
-            // Focus & Rack Focus A-B
-            SectionHeader("Focus & Rack A↔B", manual.focusMode.label)
+            // Focus & 3-Point Cine Rack Focus A / B / C
+            SectionHeader("FOCUS & 3-POINT RACK SYSTEM", manual.focusMode.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FocusMode.entries.forEach { fm ->
                     val enabled = fm != FocusMode.MANUAL || profile?.supportsManualFocus == true
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = fm.label,
                         selected = manual.focusMode == fm,
-                        onClick = { if (enabled) onUpdateManual { it.copy(focusMode = fm) } },
                         enabled = enabled,
-                        label = { Text(fm.label) }
+                        onClick = { if (enabled) onUpdateManual { it.copy(focusMode = fm) } }
                     )
                 }
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "AF-L",
                     selected = manual.focusLocked,
-                    onClick = { onUpdateManual { it.copy(focusLocked = !it.focusLocked) } },
-                    label = { Text("AF-L") }
+                    accentColor = TallyCrimson,
+                    onClick = { onUpdateManual { it.copy(focusLocked = !it.focusLocked) } }
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "LENS LOCK",
                     selected = manual.lensLocked,
-                    onClick = { onUpdateManual { it.copy(lensLocked = !it.lensLocked) } },
-                    label = { Text("Lens Lock") }
+                    accentColor = TallyCrimson,
+                    onClick = { onUpdateManual { it.copy(lensLocked = !it.lensLocked) } }
                 )
             }
             if (manual.focusMode == FocusMode.MANUAL && profile?.supportsManualFocus == true) {
-                Text(
-                    text = "Focus Distance: ${String.format("%.2f D", manual.focusDistanceDiopters)} (Min ${String.format("%.1f D", profile.minimumFocusDistanceDiopters)})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MistGrey
-                )
-                Slider(
+                CinemaVernierRuler(
+                    label = "FOLLOW FOCUS (MIN ${String.format("%.1f D", profile.minimumFocusDistanceDiopters)})",
+                    displayValue = "${String.format("%.2f D", manual.focusDistanceDiopters)}",
                     value = manual.focusDistanceDiopters,
-                    onValueChange = { d -> onUpdateManual { it.copy(focusDistanceDiopters = d) } },
-                    valueRange = 0f..profile.minimumFocusDistanceDiopters.coerceAtLeast(0.1f)
+                    valueRange = 0f..profile.minimumFocusDistanceDiopters.coerceAtLeast(0.1f),
+                    accentColor = OpticalCyan,
+                    onValueChange = { d -> onUpdateManual { it.copy(focusDistanceDiopters = d) } }
                 )
+
+                // Set Cue Points A / B / C
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedButton(onClick = { onUpdateManual { it.copy(rackFocusPointA = it.focusDistanceDiopters) } }) {
-                        Text("Set A (${String.format("%.1f", manual.rackFocusPointA)})")
-                    }
-                    OutlinedButton(onClick = { onUpdateManual { it.copy(rackFocusPointB = it.focusDistanceDiopters) } }) {
-                        Text("Set B (${String.format("%.1f", manual.rackFocusPointB)})")
-                    }
-                    Button(
-                        onClick = { onRunRackFocus(true) },
-                        enabled = !state.isRackFocusing
-                    ) {
-                        Text(if (state.isRackFocusing) "Racking..." else "Rack A→B")
-                    }
-                    Button(
-                        onClick = { onRunRackFocus(false) },
-                        enabled = !state.isRackFocusing
-                    ) {
-                        Text("Rack B→A")
-                    }
+                    CinemaHardwareButton(
+                        label = "SET A (${String.format("%.1f", manual.rackFocusPointA)})",
+                        selected = false,
+                        accentColor = OpticalCyan,
+                        onClick = { onUpdateManual { it.copy(rackFocusPointA = it.focusDistanceDiopters) } }
+                    )
+                    CinemaHardwareButton(
+                        label = "SET B (${String.format("%.1f", manual.rackFocusPointB)})",
+                        selected = false,
+                        accentColor = CinemaAmber,
+                        onClick = { onUpdateManual { it.copy(rackFocusPointB = it.focusDistanceDiopters) } }
+                    )
+                    CinemaHardwareButton(
+                        label = "SET C (${String.format("%.1f", manual.rackFocusPointC)})",
+                        selected = false,
+                        accentColor = ScopeEmerald,
+                        onClick = { onUpdateManual { it.copy(rackFocusPointC = it.focusDistanceDiopters) } }
+                    )
                 }
+
+                // Trigger Cue Points A / B / C + A<->B
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CinemaHardwareButton(
+                        label = if (state.isRackFocusing) "RACKING..." else "GO A",
+                        selected = state.isRackFocusing,
+                        enabled = !state.isRackFocusing,
+                        accentColor = OpticalCyan,
+                        onClick = { onRunRackFocusCue('A') }
+                    )
+                    CinemaHardwareButton(
+                        label = "GO B",
+                        selected = false,
+                        enabled = !state.isRackFocusing,
+                        accentColor = CinemaAmber,
+                        onClick = { onRunRackFocusCue('B') }
+                    )
+                    CinemaHardwareButton(
+                        label = "GO C",
+                        selected = false,
+                        enabled = !state.isRackFocusing,
+                        accentColor = ScopeEmerald,
+                        onClick = { onRunRackFocusCue('C') }
+                    )
+                    CinemaHardwareButton(
+                        label = "A→B",
+                        selected = false,
+                        enabled = !state.isRackFocusing,
+                        onClick = { onRunRackFocus(true) }
+                    )
+                    CinemaHardwareButton(
+                        label = "B→A",
+                        selected = false,
+                        enabled = !state.isRackFocusing,
+                        onClick = { onRunRackFocus(false) }
+                    )
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(600L to "0.6s", 1200L to "1.2s", 2500L to "2.5s").forEach { (ms, lbl) ->
-                        FilterChip(
+                    listOf(600L to "0.6s", 1200L to "1.2s", 2500L to "2.5s", 4000L to "4.0s").forEach { (ms, lbl) ->
+                        CinemaHardwareButton(
+                            label = "SPEED $lbl",
                             selected = manual.rackFocusDurationMs == ms,
-                            onClick = { onUpdateManual { it.copy(rackFocusDurationMs = ms) } },
-                            label = { Text("Rack $lbl") }
+                            onClick = { onUpdateManual { it.copy(rackFocusDurationMs = ms) } }
                         )
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CinemaHardwareButton(
+                    label = "FOCUS PEAKING",
                     selected = state.monitoringConfig.focusPeakingEnabled,
-                    onClick = { onUpdateMonitoring { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) } },
-                    label = { Text("Focus Peaking") }
+                    accentColor = ScopeEmerald,
+                    onClick = { onUpdateMonitoring { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) } }
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "2x FOCUS MAG",
                     selected = state.monitoringConfig.focusMagnification,
-                    onClick = { onUpdateMonitoring { it.copy(focusMagnification = !it.focusMagnification) } },
-                    label = { Text("2x Focus Mag") }
+                    accentColor = OpticalCyan,
+                    onClick = { onUpdateMonitoring { it.copy(focusMagnification = !it.focusMagnification) } }
                 )
             }
 
             // White Balance & Kelvin + Tint
             SectionHeader(
-                "White Balance",
+                "WHITE BALANCE / KELVIN",
                 if (manual.whiteBalanceMode == WhiteBalanceMode.CUSTOM_KELVIN) "${manual.kelvinTemp}K (Tint ${manual.tintShift})" else manual.whiteBalanceMode.label
             )
             Row(
@@ -249,59 +326,68 @@ fun ManualDslrSheet(
             ) {
                 WhiteBalanceMode.entries.forEach { wb ->
                     val allowed = wb != WhiteBalanceMode.CUSTOM_KELVIN || profile?.supportsManualPostProcessing == true
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = wb.label,
                         selected = manual.whiteBalanceMode == wb,
-                        onClick = { if (allowed) onUpdateManual { it.copy(whiteBalanceMode = wb) } },
                         enabled = allowed,
-                        label = { Text(wb.label) }
+                        onClick = { if (allowed) onUpdateManual { it.copy(whiteBalanceMode = wb) } }
                     )
                 }
             }
             if (manual.whiteBalanceMode == WhiteBalanceMode.CUSTOM_KELVIN) {
-                Text("Kelvin: ${manual.kelvinTemp}K", style = MaterialTheme.typography.labelSmall, color = MistGrey)
-                Slider(
+                CinemaVernierRuler(
+                    label = "COLOR TEMP (KELVIN)",
+                    displayValue = "${manual.kelvinTemp}K",
                     value = manual.kelvinTemp.toFloat(),
-                    onValueChange = { k -> onUpdateManual { it.copy(kelvinTemp = k.roundToInt()) } },
-                    valueRange = 2200f..9500f
+                    valueRange = 2200f..9500f,
+                    accentColor = CinemaAmber,
+                    onValueChange = { k -> onUpdateManual { it.copy(kelvinTemp = k.roundToInt()) } }
                 )
-                Text("Tint (G/M): ${manual.tintShift}", style = MaterialTheme.typography.labelSmall, color = MistGrey)
-                Slider(
+                CinemaVernierRuler(
+                    label = "GREEN / MAGENTA TINT",
+                    displayValue = String.format("%+d", manual.tintShift),
                     value = manual.tintShift.toFloat(),
-                    onValueChange = { t -> onUpdateManual { it.copy(tintShift = t.roundToInt()) } },
-                    valueRange = -50f..50f
+                    valueRange = -50f..50f,
+                    centerZeroMarker = true,
+                    accentColor = ScopeEmerald,
+                    onValueChange = { t -> onUpdateManual { it.copy(tintShift = t.roundToInt()) } }
                 )
             }
 
             // Exposure Compensation, AE Lock & Metering
             val evVal = manual.exposureCompensationSteps * (profile?.aeCompensationStepEv ?: 0.33f)
-            SectionHeader("Exposure & Metering", String.format("%+.1f EV", evVal))
+            SectionHeader("EXPOSURE BIAS & METERING", String.format("%+.1f EV", evVal))
             val minEv = profile?.aeCompensationRange?.first ?: -6
             val maxEv = profile?.aeCompensationRange?.last ?: 6
-            Slider(
+            CinemaVernierRuler(
+                label = "EV COMPENSATION TRIM",
+                displayValue = String.format("%+.1f EV", evVal),
                 value = manual.exposureCompensationSteps.toFloat(),
-                onValueChange = { s -> onUpdateManual { it.copy(exposureCompensationSteps = s.roundToInt()) } },
-                valueRange = minEv.toFloat()..maxEv.toFloat()
+                valueRange = minEv.toFloat()..maxEv.toFloat(),
+                centerZeroMarker = true,
+                onValueChange = { s -> onUpdateManual { it.copy(exposureCompensationSteps = s.roundToInt()) } }
             )
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "AE-LOCK",
                     selected = manual.aeLocked,
-                    onClick = { onUpdateManual { it.copy(aeLocked = !it.aeLocked) } },
-                    label = { Text("AE-Lock") }
+                    accentColor = TallyCrimson,
+                    onClick = { onUpdateManual { it.copy(aeLocked = !it.aeLocked) } }
                 )
                 MeteringMode.entries.forEach { mm ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = mm.label,
                         selected = manual.meteringMode == mm,
-                        onClick = { onUpdateManual { it.copy(meteringMode = mm) } },
-                        label = { Text(mm.label) }
+                        onClick = { onUpdateManual { it.copy(meteringMode = mm) } }
                     )
                 }
             }
 
             // Stabilization, Anti-Flicker & Lens Correction
-            SectionHeader("Stabilization & Optics", manual.stabilizationMode.label)
+            SectionHeader("STABILIZATION & OPTICS", manual.stabilizationMode.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -313,34 +399,34 @@ fun ManualDslrSheet(
                         StabilizationMode.OIS -> profile?.supportsOis == true
                         StabilizationMode.HYBRID -> profile?.supportsEis == true && profile.supportsOis
                     }
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = st.label,
                         selected = manual.stabilizationMode == st,
-                        onClick = { if (enabled) onUpdateManual { it.copy(stabilizationMode = st) } },
                         enabled = enabled,
-                        label = { Text(st.label) }
+                        onClick = { if (enabled) onUpdateManual { it.copy(stabilizationMode = st) } }
                     )
                 }
             }
 
-            SectionHeader("Flicker & Lens Correction", manual.flickerMode.label)
+            SectionHeader("ANTI-FLICKER & LENS GEOMETRY", manual.flickerMode.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FlickerControlMode.entries.forEach { fm ->
                     val supported = profile?.supportedAntibandingModes?.contains(fm) != false
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = fm.label,
                         selected = manual.flickerMode == fm,
-                        onClick = { if (supported) onUpdateManual { it.copy(flickerMode = fm) } },
                         enabled = supported,
-                        label = { Text(fm.label) }
+                        onClick = { if (supported) onUpdateManual { it.copy(flickerMode = fm) } }
                     )
                 }
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "DISTORTION CORR",
                     selected = manual.distortionCorrectionEnabled,
-                    onClick = { onUpdateManual { it.copy(distortionCorrectionEnabled = !it.distortionCorrectionEnabled) } },
                     enabled = profile?.supportsDistortionCorrection == true || profile?.supportsColorCorrection == true,
-                    label = { Text("Lens Correction") }
+                    onClick = { onUpdateManual { it.copy(distortionCorrectionEnabled = !it.distortionCorrectionEnabled) } }
                 )
             }
         }
@@ -357,127 +443,140 @@ fun VideoProSheet(
     val profile = state.activeProfile
     val vc = state.videoConfig
 
-    ControlSheetContainer(title = "Cinema Video & Mode Config", onClose = onClose) {
+    ControlSheetContainer(title = "CINEMA CODEC & RECORDING DECK", onClose = onClose) {
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            SectionHeader("Resolution", vc.resolution.label)
+            SectionHeader("SENSOR RASTER", vc.resolution.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 VideoResolution.entries.forEach { res ->
                     val supported = profile?.supportedVideoResolutions?.contains(res) == true
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = res.label,
                         selected = vc.resolution == res,
-                        onClick = { if (supported) onUpdateVideo(true) { it.copy(resolution = res) } },
                         enabled = supported,
-                        label = { Text(res.label) }
+                        onClick = { if (supported) onUpdateVideo(true) { it.copy(resolution = res) } }
                     )
                 }
             }
 
             val supportedFps = profile?.supportedFpsByResolution?.get(vc.resolution) ?: listOf(30)
-            SectionHeader("Frame Rate", "${vc.targetFps} FPS")
+            SectionHeader("PROJECT FRAME RATE", "${vc.targetFps} FPS")
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 listOf(12, 15, 24, 25, 30, 48, 50, 60, 90, 120, 240).forEach { fps ->
                     val supported = supportedFps.contains(fps)
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = "$fps",
                         selected = vc.targetFps == fps,
-                        onClick = { if (supported) onUpdateVideo(true) { it.copy(targetFps = fps) } },
                         enabled = supported,
-                        label = { Text("$fps") }
+                        onClick = { if (supported) onUpdateVideo(true) { it.copy(targetFps = fps) } }
                     )
                 }
             }
 
-            SectionHeader("Codec & Color Profile", vc.codec.label)
+            SectionHeader("CODEC & DYNAMIC RANGE", vc.codec.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 VideoCodec.entries.forEach { codec ->
                     val supported = profile?.supportedVideoCodecs?.contains(codec) == true
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = codec.label,
                         selected = vc.codec == codec,
-                        onClick = { if (supported) onUpdateVideo(false) { it.copy(codec = codec) } },
                         enabled = supported,
-                        label = { Text(codec.label) }
+                        onClick = { if (supported) onUpdateVideo(false) { it.copy(codec = codec) } }
                     )
                 }
             }
 
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "10-BIT HDR",
                     selected = vc.bitDepth10Bit,
-                    onClick = { onUpdateVideo(true) { it.copy(bitDepth10Bit = !it.bitDepth10Bit, hdrEnabled = !it.bitDepth10Bit) } },
                     enabled = profile?.supports10Bit == true,
-                    label = { Text("10-Bit HDR") }
+                    accentColor = OpticalCyan,
+                    onClick = { onUpdateVideo(true) { it.copy(bitDepth10Bit = !it.bitDepth10Bit, hdrEnabled = !it.bitDepth10Bit) } }
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "LOG GAMMA",
                     selected = vc.logProfileEnabled,
-                    onClick = { onUpdateVideo(false) { it.copy(logProfileEnabled = !it.logProfileEnabled) } },
                     enabled = profile?.supportsLogProfile == true,
-                    label = { Text("Log Profile") }
+                    accentColor = OpticalCyan,
+                    onClick = { onUpdateVideo(false) { it.copy(logProfileEnabled = !it.logProfileEnabled) } }
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "PROXY 480P",
                     selected = vc.proxyRecordingEnabled,
-                    onClick = { onUpdateVideo(false) { it.copy(proxyRecordingEnabled = !it.proxyRecordingEnabled) } },
-                    label = { Text("Proxy 480p MP4") }
+                    accentColor = ScopeEmerald,
+                    onClick = { onUpdateVideo(false) { it.copy(proxyRecordingEnabled = !it.proxyRecordingEnabled) } }
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "VERTICAL 9:16",
                     selected = vc.verticalRecording,
-                    onClick = { onUpdateVideo(true) { it.copy(verticalRecording = !it.verticalRecording) } },
-                    label = { Text("Vertical 9:16") }
+                    onClick = { onUpdateVideo(true) { it.copy(verticalRecording = !it.verticalRecording) } }
                 )
             }
             if (profile?.supports10Bit != true) {
                 UnsupportedReasonBanner(profile?.unsupportedReasons?.get("10-Bit / HDR Video") ?: "10-bit HDR unavailable on this sensor/encoder.")
             }
 
-            SectionHeader("Video Bitrate", "${vc.bitrateMbps} Mbps (${vc.bitrateMode.label})")
-            Slider(
+            val remSec = ShutterPresets.estimateRemainingRecordSeconds(state.telemetry.availableStorageBytes, vc.bitrateMbps)
+            SectionHeader("RECORDING BITRATE", "${vc.bitrateMbps} Mbps • REM ${ShutterPresets.formatRemainingTime(remSec)}")
+            CinemaPrecisionFader(
+                label = "Target Bitrate (${vc.bitrateMode.label})",
                 value = vc.bitrateMbps.toFloat(),
-                onValueChange = { mbps -> onUpdateVideo(true) { it.copy(bitrateMbps = mbps.roundToInt()) } },
-                valueRange = 10f..150f
+                valueRange = 10f..150f,
+                accentColor = CinemaAmber,
+                formatValue = { "${it.roundToInt()} Mbps" },
+                onValueChange = { mbps -> onUpdateVideo(true) { it.copy(bitrateMbps = mbps.roundToInt()) } }
             )
 
-            SectionHeader("Auto-Split File Limit", if (vc.autoSplitMb == 0) "Off" else "${vc.autoSplitMb} MB")
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0 to "Off", 1024 to "1 GB", 2048 to "2 GB", 3800 to "3.8 GB").forEach { (mb, lbl) ->
-                    FilterChip(
+            SectionHeader("REEL AUTO-SPLIT LIMIT", if (vc.autoSplitMb == 0) "CONTINUOUS" else "${vc.autoSplitMb} MB")
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(0 to "OFF", 1024 to "1 GB", 2048 to "2 GB", 3800 to "3.8 GB").forEach { (mb, lbl) ->
+                    CinemaHardwareButton(
+                        label = lbl,
                         selected = vc.autoSplitMb == mb,
-                        onClick = { onUpdateVideo(false) { it.copy(autoSplitMb = mb) } },
-                        label = { Text(lbl) }
+                        onClick = { onUpdateVideo(false) { it.copy(autoSplitMb = mb) } }
                     )
                 }
             }
 
             if (state.shootingMode == ShootingMode.TIME_LAPSE || state.shootingMode == ShootingMode.HYPERLAPSE) {
-                SectionHeader("Time-Lapse Interval", "${vc.timeLapseIntervalMs / 1000f}s")
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SectionHeader("TIME-LAPSE SHUTTER INTERVAL", "${vc.timeLapseIntervalMs / 1000f}s")
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     listOf(1000L, 2000L, 5000L, 10000L, 30000L).forEach { ms ->
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = "${ms / 1000}s",
                             selected = vc.timeLapseIntervalMs == ms,
-                            onClick = { onUpdateVideo(false) { it.copy(timeLapseIntervalMs = ms) } },
-                            label = { Text("${ms / 1000}s") }
+                            onClick = { onUpdateVideo(false) { it.copy(timeLapseIntervalMs = ms) } }
                         )
                     }
                 }
-                SectionHeader("Output Playback FPS", "${vc.timeLapseOutputFps} fps")
+                SectionHeader("OUTPUT TIMELINE FPS", "${vc.timeLapseOutputFps} fps")
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(24, 25, 30, 60).forEach { fps ->
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = "$fps",
                             selected = vc.timeLapseOutputFps == fps,
-                            onClick = { onUpdateVideo(false) { it.copy(timeLapseOutputFps = fps) } },
-                            label = { Text("$fps") }
+                            onClick = { onUpdateVideo(false) { it.copy(timeLapseOutputFps = fps) } }
                         )
                     }
                 }
@@ -485,23 +584,24 @@ fun VideoProSheet(
 
             if (state.shootingMode == ShootingMode.PORTRAIT) {
                 val portraitLabel = if (profile?.supportsBokehExtension == true) {
-                    "Hardware Optical Bokeh Active"
+                    "HARDWARE BOKEH ACTIVE"
                 } else {
-                    "Software Background Blur (${(state.portraitConfig.backgroundBlurIntensity * 100).roundToInt()}%)"
+                    "DOF BLUR (${(state.portraitConfig.backgroundBlurIntensity * 100).roundToInt()}%)"
                 }
-                SectionHeader("Portrait Depth & Tracking", portraitLabel)
-                Slider(
+                SectionHeader("PORTRAIT DEPTH FALLOFF", portraitLabel)
+                CinemaPrecisionFader(
+                    label = "Background Defocus",
                     value = state.portraitConfig.backgroundBlurIntensity,
-                    onValueChange = { b -> onUpdatePortrait { it.copy(backgroundBlurIntensity = b) } },
-                    valueRange = 0f..1f
+                    valueRange = 0f..1f,
+                    formatValue = { "${(it * 100).roundToInt()}%" },
+                    onValueChange = { b -> onUpdatePortrait { it.copy(backgroundBlurIntensity = b) } }
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = state.portraitConfig.faceDetectionEnabled,
-                        onClick = { onUpdatePortrait { it.copy(faceDetectionEnabled = !it.faceDetectionEnabled) } },
-                        label = { Text("Face / Eye Track") }
-                    )
-                }
+                CinemaHardwareSwitchRow(
+                    title = "Face / Eye Auto Detection",
+                    subtitle = "Prioritize eye plane focus during shallow depth capture.",
+                    checked = state.portraitConfig.faceDetectionEnabled,
+                    onCheckedChange = { on -> onUpdatePortrait { it.copy(faceDetectionEnabled = on) } }
+                )
             }
         }
     }
@@ -515,9 +615,12 @@ fun PhotoProSheet(
 ) {
     val profile = state.activeProfile
     val pc = state.photoConfig
-    ControlSheetContainer(title = "Professional Photography", onClose = onClose) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SectionHeader("Capture Format", pc.format.label)
+    ControlSheetContainer(title = "STILL & RAW CAPTURE DECK", onClose = onClose) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SectionHeader("STILL FILE FORMAT", pc.format.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -528,11 +631,11 @@ fun PhotoProSheet(
                         PhotoFormat.HEIC -> profile?.supportsHeic == true
                         PhotoFormat.RAW_DNG, PhotoFormat.RAW_PLUS_JPEG -> profile?.supportsRawDng == true
                     }
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = fmt.label,
                         selected = pc.format == fmt,
-                        onClick = { if (supported) onUpdatePhoto(true) { it.copy(format = fmt) } },
                         enabled = supported,
-                        label = { Text(fmt.label) }
+                        onClick = { if (supported) onUpdatePhoto(true) { it.copy(format = fmt) } }
                     )
                 }
             }
@@ -540,39 +643,31 @@ fun PhotoProSheet(
                 UnsupportedReasonBanner(profile?.unsupportedReasons?.get("RAW DNG") ?: "RAW DNG unsupported.")
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Exposure Bracketing (3-Frame HDR Fusion)", style = MaterialTheme.typography.titleSmall)
-                    Text("Captures -2 / 0 / +2 EV stops and blends highlights & shadows.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
-                }
-                Switch(
-                    checked = pc.exposureBracketingEnabled,
-                    onCheckedChange = { enabled -> onUpdatePhoto(false) { it.copy(exposureBracketingEnabled = enabled) } }
-                )
-            }
+            CinemaHardwareSwitchRow(
+                title = "Exposure Bracketing (3-Frame HDR)",
+                subtitle = "Captures -2 / 0 / +2 EV stops and blends highlights & shadows.",
+                checked = pc.exposureBracketingEnabled,
+                onCheckedChange = { enabled -> onUpdatePhoto(false) { it.copy(exposureBracketingEnabled = enabled) } }
+            )
 
-            SectionHeader("Self-Timer", if (pc.selfTimerSeconds == 0) "Off" else "${pc.selfTimerSeconds}s")
+            SectionHeader("SELF-TIMER DELAY", if (pc.selfTimerSeconds == 0) "OFF" else "${pc.selfTimerSeconds}s")
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(0, 3, 5, 10).forEach { sec ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = if (sec == 0) "OFF" else "${sec}s",
                         selected = pc.selfTimerSeconds == sec,
-                        onClick = { onUpdatePhoto(false) { it.copy(selfTimerSeconds = sec) } },
-                        label = { Text(if (sec == 0) "Off" else "${sec}s") }
+                        onClick = { onUpdatePhoto(false) { it.copy(selfTimerSeconds = sec) } }
                     )
                 }
             }
 
-            SectionHeader("Burst Shooting", if (pc.burstCount == 1) "Single" else "${pc.burstCount} Frames")
+            SectionHeader("CONTINUOUS BURST", if (pc.burstCount == 1) "SINGLE" else "${pc.burstCount} FRAMES")
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(1, 3, 5, 10).forEach { b ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = if (b == 1) "SINGLE" else "${b}X BURST",
                         selected = pc.burstCount == b,
-                        onClick = { onUpdatePhoto(false) { it.copy(burstCount = b) } },
-                        label = { Text(if (b == 1) "Single" else "${b}x") }
+                        onClick = { onUpdatePhoto(false) { it.copy(burstCount = b) } }
                     )
                 }
             }
@@ -586,106 +681,148 @@ fun ScopesConfigSheet(
     onUpdate: ((MonitoringConfig) -> MonitoringConfig) -> Unit,
     onClose: () -> Unit
 ) {
-    ControlSheetContainer(title = "Cinematic Monitoring & Framing", onClose = onClose) {
+    ControlSheetContainer(title = "SCOPES, ASSIST & FRAME MATTE", onClose = onClose) {
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SectionHeader("Real-Time Scopes", "Live Frame Analysis")
+            SectionHeader("SIGNAL SCOPES", "LIVE HARDWARE ANALYSIS")
             FlowToggleRow(
                 items = listOf(
-                    Triple("Luma Hist", config.showLuminanceHistogram) { onUpdate { it.copy(showLuminanceHistogram = !it.showLuminanceHistogram) } },
-                    Triple("RGB Hist", config.showRgbHistogram) { onUpdate { it.copy(showRgbHistogram = !it.showRgbHistogram) } },
-                    Triple("Waveform", config.showWaveform) { onUpdate { it.copy(showWaveform = !it.showWaveform) } },
-                    Triple("RGB Parade", config.showRgbParade) { onUpdate { it.copy(showRgbParade = !it.showRgbParade) } },
-                    Triple("Vectorscope", config.showVectorscope) { onUpdate { it.copy(showVectorscope = !it.showVectorscope) } },
-                    Triple("Clipping", config.clippingIndicators) { onUpdate { it.copy(clippingIndicators = !it.clippingIndicators) } },
-                    Triple("Exp Meter", config.showExposureMeter) { onUpdate { it.copy(showExposureMeter = !it.showExposureMeter) } },
-                    Triple("Audio Meter", config.showAudioMeter) { onUpdate { it.copy(showAudioMeter = !it.showAudioMeter) } }
+                    Triple("LUMA HIST", config.showLuminanceHistogram) { onUpdate { it.copy(showLuminanceHistogram = !it.showLuminanceHistogram) } },
+                    Triple("RGB HIST", config.showRgbHistogram) { onUpdate { it.copy(showRgbHistogram = !it.showRgbHistogram) } },
+                    Triple("WAVEFORM", config.showWaveform) { onUpdate { it.copy(showWaveform = !it.showWaveform) } },
+                    Triple("RGB PARADE", config.showRgbParade) { onUpdate { it.copy(showRgbParade = !it.showRgbParade) } },
+                    Triple("VECTORSCOPE", config.showVectorscope) { onUpdate { it.copy(showVectorscope = !it.showVectorscope) } },
+                    Triple("CLIPPING", config.clippingIndicators) { onUpdate { it.copy(clippingIndicators = !it.clippingIndicators) } },
+                    Triple("EXP METER", config.showExposureMeter) { onUpdate { it.copy(showExposureMeter = !it.showExposureMeter) } },
+                    Triple("AUDIO VU", config.showAudioMeter) { onUpdate { it.copy(showAudioMeter = !it.showAudioMeter) } }
                 )
             )
 
-            SectionHeader("Exposure & Focus Assists", "Pixel Overlays")
+            SectionHeader("EXPOSURE & FOCUS ASSISTS", "VIEWFINDER OVERLAYS")
             FlowToggleRow(
                 items = listOf(
-                    Triple("Zebra (${config.zebraThresholdIre}%)", config.zebraEnabled) { onUpdate { it.copy(zebraEnabled = !it.zebraEnabled) } },
-                    Triple("False Color", config.falseColorEnabled) { onUpdate { it.copy(falseColorEnabled = !it.falseColorEnabled) } },
-                    Triple("Focus Peaking", config.focusPeakingEnabled) { onUpdate { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) } },
-                    Triple("Safe Area", config.safeAreaGuide) { onUpdate { it.copy(safeAreaGuide = !it.safeAreaGuide) } },
-                    Triple("Crosshair", config.centerCrosshair) { onUpdate { it.copy(centerCrosshair = !it.centerCrosshair) } },
-                    Triple("Level", config.levelIndicator) { onUpdate { it.copy(levelIndicator = !it.levelIndicator) } }
+                    Triple("ZEBRA (${config.zebraThresholdIre}%)", config.zebraEnabled) { onUpdate { it.copy(zebraEnabled = !it.zebraEnabled) } },
+                    Triple("FALSE COLOR", config.falseColorEnabled) { onUpdate { it.copy(falseColorEnabled = !it.falseColorEnabled) } },
+                    Triple("IRE LEGEND", config.falseColorLegendVisible) { onUpdate { it.copy(falseColorLegendVisible = !it.falseColorLegendVisible) } },
+                    Triple("SPOT METER", config.spotMeterEnabled) { onUpdate { it.copy(spotMeterEnabled = !it.spotMeterEnabled) } },
+                    Triple("PEAKING", config.focusPeakingEnabled) { onUpdate { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) } },
+                    Triple("SAFE AREA", config.safeAreaGuide) { onUpdate { it.copy(safeAreaGuide = !it.safeAreaGuide) } },
+                    Triple("CROSSHAIR", config.centerCrosshair) { onUpdate { it.copy(centerCrosshair = !it.centerCrosshair) } },
+                    Triple("HORIZON", config.levelIndicator) { onUpdate { it.copy(levelIndicator = !it.levelIndicator) } }
                 )
             )
             if (config.zebraEnabled) {
-                Text("Zebra Threshold: ${config.zebraThresholdIre} IRE", style = MaterialTheme.typography.labelSmall, color = MistGrey)
-                Slider(
+                CinemaPrecisionFader(
+                    label = "Zebra Highlight Threshold",
                     value = config.zebraThresholdIre.toFloat(),
-                    onValueChange = { z -> onUpdate { it.copy(zebraThresholdIre = z.roundToInt()) } },
-                    valueRange = 70f..100f
+                    valueRange = 70f..100f,
+                    accentColor = TallyCrimson,
+                    formatValue = { "${it.roundToInt()} IRE" },
+                    onValueChange = { z -> onUpdate { it.copy(zebraThresholdIre = z.roundToInt()) } }
                 )
             }
 
-            SectionHeader("Scope Layout & Opacity", "${(config.scopeOpacity * 100).roundToInt()}%")
-            Slider(
+            if (config.focusPeakingEnabled) {
+                SectionHeader("PEAKING COLOR & SENSITIVITY", config.focusPeakingColor.label)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PeakingColor.entries.forEach { pc ->
+                        CinemaHardwareButton(
+                            label = pc.label.uppercase(),
+                            selected = config.focusPeakingColor == pc,
+                            accentColor = Color(pc.argb),
+                            onClick = { onUpdate { it.copy(focusPeakingColor = pc) } }
+                        )
+                    }
+                }
+                CinemaPrecisionFader(
+                    label = "Edge Sensitivity Threshold",
+                    value = config.focusPeakingThreshold.toFloat(),
+                    valueRange = 18f..90f,
+                    accentColor = Color(config.focusPeakingColor.argb),
+                    formatValue = { "${it.roundToInt()}" },
+                    onValueChange = { th -> onUpdate { it.copy(focusPeakingThreshold = th.roundToInt()) } }
+                )
+            }
+
+            SectionHeader("SCOPE DOCK & OPACITY", "${(config.scopeOpacity * 100).roundToInt()}%")
+            CinemaPrecisionFader(
+                label = "Scope Panel Opacity",
                 value = config.scopeOpacity,
-                onValueChange = { op -> onUpdate { it.copy(scopeOpacity = op) } },
-                valueRange = 0.4f..1.0f
+                valueRange = 0.4f..1.0f,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { op -> onUpdate { it.copy(scopeOpacity = op) } }
             )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ScopeSizePreset.entries.forEach { sz ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = sz.label.uppercase(),
                         selected = config.scopeSize == sz,
-                        onClick = { onUpdate { it.copy(scopeSize = sz) } },
-                        label = { Text(sz.label) }
+                        onClick = { onUpdate { it.copy(scopeSize = sz) } }
                     )
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ScopeDockPosition.entries.forEach { dock ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = dock.label.uppercase(),
                         selected = config.scopeDock == dock,
-                        onClick = { onUpdate { it.copy(scopeDock = dock) } },
-                        label = { Text(dock.label) }
+                        onClick = { onUpdate { it.copy(scopeDock = dock) } }
                     )
                 }
             }
 
-            SectionHeader("Grid Overlays", config.gridOverlay.label)
+            SectionHeader("COMPOSITION GRIDS", config.gridOverlay.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 GridOverlayType.entries.forEach { g ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = g.label.uppercase(),
                         selected = config.gridOverlay == g,
-                        onClick = { onUpdate { it.copy(gridOverlay = g) } },
-                        label = { Text(g.label) }
+                        onClick = { onUpdate { it.copy(gridOverlay = g) } }
                     )
                 }
             }
 
-            SectionHeader("Frame Aspect & Anamorphic", config.anamorphicDeSqueeze.label)
+            SectionHeader("ASPECT RATIO MATTE & DESQUEEZE", config.frameGuide.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FrameGuideType.entries.forEach { fg ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = fg.label,
                         selected = config.frameGuide == fg,
-                        onClick = { onUpdate { it.copy(frameGuide = fg) } },
-                        label = { Text(fg.label) }
+                        onClick = { onUpdate { it.copy(frameGuide = fg) } }
                     )
                 }
+            }
+            if (config.frameGuide != FrameGuideType.NONE) {
+                CinemaPrecisionFader(
+                    label = "Letterbox Matte Opacity",
+                    value = config.frameGuideMaskAlpha,
+                    valueRange = 0.15f..1.0f,
+                    accentColor = CinemaAmber,
+                    formatValue = { "${(it * 100).roundToInt()}%" },
+                    onValueChange = { a -> onUpdate { it.copy(frameGuideMaskAlpha = a) } }
+                )
             }
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 AnamorphicDeSqueeze.entries.forEach { sq ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = "DESQUEEZE ${sq.label}",
                         selected = config.anamorphicDeSqueeze == sq,
-                        onClick = { onUpdate { it.copy(anamorphicDeSqueeze = sq) } },
-                        label = { Text("Desqueeze ${sq.label}") }
+                        accentColor = OpticalCyan,
+                        onClick = { onUpdate { it.copy(anamorphicDeSqueeze = sq) } }
                     )
                 }
             }
@@ -703,35 +840,34 @@ fun LutAndColorSheet(
     onClose: () -> Unit
 ) {
     val g = state.colorGrading
-    ControlSheetContainer(title = "3D LUT & Color Grading", onClose = onClose) {
+    ControlSheetContainer(title = "3D LUT, COLOR WHEELS & FILM LAB", onClose = onClose) {
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Switch(
-                        checked = g.lutEnabled,
-                        onCheckedChange = { on -> onUpdateGrading { it.copy(lutEnabled = on) } }
-                    )
-                    Text("GPU LUT", style = MaterialTheme.typography.titleSmall)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = onImportCubeLut) {
-                        Icon(Icons.Default.Add, contentDescription = "Import .cube LUT", modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Import")
-                    }
-                    OutlinedButton(onClick = onExportCubeLut) {
-                        Icon(Icons.Default.Download, contentDescription = "Export .cube LUT", modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Export .cube")
-                    }
-                }
+            CinemaHardwareSwitchRow(
+                title = "Real-Time GPU 3D LUT Engine",
+                subtitle = "17x17x17 OpenGL ES trilinear color pipeline.",
+                checked = g.lutEnabled,
+                accentColor = CinemaAmber,
+                onCheckedChange = { on -> onUpdateGrading { it.copy(lutEnabled = on) } }
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CinemaHardwareButton(
+                    label = "IMPORT .CUBE",
+                    selected = false,
+                    accentColor = OpticalCyan,
+                    onClick = onImportCubeLut,
+                    modifier = Modifier.weight(1f)
+                )
+                CinemaHardwareButton(
+                    label = "EXPORT .CUBE",
+                    selected = false,
+                    accentColor = ScopeEmerald,
+                    onClick = onExportCubeLut,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             Row(
@@ -739,31 +875,31 @@ fun LutAndColorSheet(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 state.availableLuts.forEach { lut ->
-                    FilterChip(
-                        selected = g.activeLutId == lut.id && g.lutEnabled,
-                        onClick = {
-                            onUpdateGrading { it.copy(lutEnabled = true, activeLutId = lut.id) }
-                        },
-                        label = { Text(lut.name) },
-                        trailingIcon = if (!lut.isBuiltIn) {
-                            {
-                                IconButton(onClick = { onDeleteCustomLut(lut.id) }) {
-                                    Icon(Icons.Default.Close, contentDescription = "Delete custom LUT", modifier = Modifier.size(16.dp))
-                                }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        CinemaHardwareButton(
+                            label = lut.name,
+                            selected = g.activeLutId == lut.id && g.lutEnabled,
+                            onClick = { onUpdateGrading { it.copy(lutEnabled = true, activeLutId = lut.id) } }
+                        )
+                        if (!lut.isBuiltIn) {
+                            IconButton(onClick = { onDeleteCustomLut(lut.id) }) {
+                                Icon(Icons.Default.Close, contentDescription = "Delete custom LUT", tint = TallyCrimson, modifier = Modifier.size(16.dp))
                             }
-                        } else null
-                    )
+                        }
+                    }
                 }
             }
 
-            Text("LUT Intensity: ${(g.lutIntensity * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall, color = MistGrey)
-            Slider(
+            CinemaPrecisionFader(
+                label = "3D LUT Blend Intensity",
                 value = g.lutIntensity,
-                onValueChange = { v -> onUpdateGrading { it.copy(lutIntensity = v) } },
-                valueRange = 0f..1f
+                valueRange = 0f..1f,
+                accentColor = CinemaAmber,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { v -> onUpdateGrading { it.copy(lutIntensity = v) } }
             )
 
-            SectionHeader("Target Color Space", g.colorSpace.label)
+            SectionHeader("TARGET COLOR SPACE", g.colorSpace.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -771,59 +907,116 @@ fun LutAndColorSheet(
                 ColorSpaceTarget.entries.forEach { cs ->
                     val supported = (cs != ColorSpaceTarget.REC_2020_HLG && cs != ColorSpaceTarget.HDR10) ||
                         state.activeProfile?.supports10Bit == true
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = cs.label,
                         selected = g.colorSpace == cs,
-                        onClick = { if (supported) onUpdateGrading { it.copy(colorSpace = cs) } },
                         enabled = supported,
-                        label = { Text(cs.label) }
+                        onClick = { if (supported) onUpdateGrading { it.copy(colorSpace = cs) } }
                     )
                 }
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Bake LUT into Recorded Video", style = MaterialTheme.typography.titleSmall)
-                    Text("Off preserves original sensor footage untouched.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
-                }
-                Switch(
-                    checked = g.bakeLutIntoVideo,
-                    onCheckedChange = { b -> onUpdateGrading { it.copy(bakeLutIntoVideo = b) } }
-                )
-            }
+            CinemaHardwareSwitchRow(
+                title = "Bake Grade & Film Effects Into MP4",
+                subtitle = "OFF = Monitoring LUT only, records clean sensor log/Rec.709.",
+                checked = g.bakeLutIntoVideo,
+                accentColor = TallyCrimson,
+                onCheckedChange = { b -> onUpdateGrading { it.copy(bakeLutIntoVideo = b) } }
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "FLIP HORIZ",
                     selected = g.flipHorizontal,
                     onClick = { onUpdateGrading { it.copy(flipHorizontal = !it.flipHorizontal) } },
-                    label = { Text("Flip H") }
+                    modifier = Modifier.weight(1f)
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "FLIP VERT",
                     selected = g.flipVertical,
                     onClick = { onUpdateGrading { it.copy(flipVertical = !it.flipVertical) } },
-                    label = { Text("Flip V") }
+                    modifier = Modifier.weight(1f)
                 )
             }
 
             HorizontalDivider(color = CinemaBorder)
-            SectionHeader("Real-Time GPU Color Wheels & Detail", "OpenGL ES")
-            GradingSlider("Exposure Trim", g.exposureEv, -2f..2f) { v -> onUpdateGrading { it.copy(exposureEv = v) } }
+            SectionHeader("INTERACTIVE COLOR WHEELS", "DAVINCI-STYLE 2D")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CinemaColorWheelPad(
+                    title = "TEMP / TINT",
+                    offsetX = g.temperature.coerceIn(-1f, 1f),
+                    offsetY = g.tint.coerceIn(-1f, 1f),
+                    onOffsetChange = { x, y ->
+                        onUpdateGrading { it.copy(temperature = x, tint = y) }
+                    },
+                    onReset = { onUpdateGrading { it.copy(temperature = 0f, tint = 0f) } },
+                    modifier = Modifier.weight(1f)
+                )
+                val rgbX = ((g.redGain - g.blueGain) / 0.55f).coerceIn(-1f, 1f)
+                val rgbY = ((1.0f - g.greenGain) / 0.45f).coerceIn(-1f, 1f)
+                CinemaColorWheelPad(
+                    title = "RGB GAIN",
+                    offsetX = rgbX,
+                    offsetY = rgbY,
+                    onOffsetChange = { x, y ->
+                        val r = (1.0f + x * 0.35f).coerceIn(0.5f, 1.6f)
+                        val b = (1.0f - x * 0.35f).coerceIn(0.5f, 1.6f)
+                        val gr = (1.0f - y * 0.35f).coerceIn(0.5f, 1.6f)
+                        onUpdateGrading { it.copy(redGain = r, greenGain = gr, blueGain = b) }
+                    },
+                    onReset = { onUpdateGrading { it.copy(redGain = 1f, greenGain = 1f, blueGain = 1f) } },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            SectionHeader("FILM OPTICS & ANALOG TEXTURE", "GLSL ES SHADER")
+            CinemaPrecisionFader(
+                label = "35mm Film Grain",
+                value = g.filmGrainIntensity,
+                valueRange = 0f..1f,
+                accentColor = CinemaAmber,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { v -> onUpdateGrading { it.copy(filmGrainIntensity = v) } }
+            )
+            CinemaPrecisionFader(
+                label = "Highlight Halation Glow",
+                value = g.halationIntensity,
+                valueRange = 0f..1f,
+                accentColor = TallyCrimson,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { v -> onUpdateGrading { it.copy(halationIntensity = v) } }
+            )
+            CinemaPrecisionFader(
+                label = "Optical Lens Vignette",
+                value = g.vignetteIntensity,
+                valueRange = 0f..1f,
+                accentColor = OpticalCyan,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { v -> onUpdateGrading { it.copy(vignetteIntensity = v) } }
+            )
+
+            HorizontalDivider(color = CinemaBorder)
+            SectionHeader("PRIMARY LIFT / GAMMA / GAIN", "PRECISION FADERS")
+            GradingSlider("Exposure Trim (EV)", g.exposureEv, -2f..2f) { v -> onUpdateGrading { it.copy(exposureEv = v) } }
             GradingSlider("Contrast", g.contrast, 0.5f..1.8f) { v -> onUpdateGrading { it.copy(contrast = v) } }
             GradingSlider("Saturation", g.saturation, 0f..1.8f) { v -> onUpdateGrading { it.copy(saturation = v) } }
-            GradingSlider("Lift (Shadows Offset)", g.lift, -0.3f..0.3f) { v -> onUpdateGrading { it.copy(lift = v) } }
+            GradingSlider("Lift (Shadows)", g.lift, -0.3f..0.3f) { v -> onUpdateGrading { it.copy(lift = v) } }
             GradingSlider("Gamma (Midtones)", g.gamma, 0.5f..1.8f) { v -> onUpdateGrading { it.copy(gamma = v) } }
-            GradingSlider("Gain (Highlights Mult)", g.gain, 0.5f..1.8f) { v -> onUpdateGrading { it.copy(gain = v) } }
-            GradingSlider("Highlights", g.highlights, -1f..1f) { v -> onUpdateGrading { it.copy(highlights = v) } }
-            GradingSlider("Shadows", g.shadows, -1f..1f) { v -> onUpdateGrading { it.copy(shadows = v) } }
-            GradingSlider("Temp Warm/Cool", g.temperature, -1f..1f) { v -> onUpdateGrading { it.copy(temperature = v) } }
-            GradingSlider("Tint G/M", g.tint, -1f..1f) { v -> onUpdateGrading { it.copy(tint = v) } }
-            GradingSlider("Red Gain", g.redGain, 0.5f..1.6f) { v -> onUpdateGrading { it.copy(redGain = v) } }
-            GradingSlider("Green Gain", g.greenGain, 0.5f..1.6f) { v -> onUpdateGrading { it.copy(greenGain = v) } }
-            GradingSlider("Blue Gain", g.blueGain, 0.5f..1.6f) { v -> onUpdateGrading { it.copy(blueGain = v) } }
-            GradingSlider("GPU Sharpness", g.sharpness, 0f..1f) { v -> onUpdateGrading { it.copy(sharpness = v) } }
+            GradingSlider("Gain (Highlights)", g.gain, 0.5f..1.8f) { v -> onUpdateGrading { it.copy(gain = v) } }
+            GradingSlider("Highlights Roll-Off", g.highlights, -1f..1f) { v -> onUpdateGrading { it.copy(highlights = v) } }
+            GradingSlider("Shadows Recovery", g.shadows, -1f..1f) { v -> onUpdateGrading { it.copy(shadows = v) } }
+            GradingSlider("GPU Detail Sharpen", g.sharpness, 0f..1f) { v -> onUpdateGrading { it.copy(sharpness = v) } }
 
-            TextButton(onClick = { onUpdateGrading { ColorGradingConfig() } }) {
-                Text("Reset Color Grading")
-            }
+            CinemaHardwareButton(
+                label = "RESET ALL COLOR GRADING",
+                selected = false,
+                accentColor = TallyCrimson,
+                onClick = { onUpdateGrading { ColorGradingConfig() } },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }
@@ -834,44 +1027,40 @@ fun AudioProSheet(
     audioInputs: List<AudioDeviceInfoUi>,
     headphoneConnected: Boolean,
     onUpdateAudio: ((AudioConfig) -> AudioConfig) -> Unit,
+    onPlayCalibrationTone: () -> Unit,
     onClose: () -> Unit
 ) {
     val ac = state.audioConfig
-    ControlSheetContainer(title = "Professional Audio", onClose = onClose) {
+    ControlSheetContainer(title = "BROADCAST AUDIO & SYNC CONSOLE", onClose = onClose) {
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Audio Recording Enabled", style = MaterialTheme.typography.titleSmall)
-                Switch(checked = ac.enabled, onCheckedChange = { onUpdateAudio { c -> c.copy(enabled = it) } })
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Audio-Only Studio Mode", style = MaterialTheme.typography.titleSmall)
-                    Text("Record standalone ${ac.format.label} via AudioRecord", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
-                }
-                Switch(checked = ac.audioOnlyMode, onCheckedChange = { onUpdateAudio { c -> c.copy(audioOnlyMode = it) } })
-            }
+            CinemaHardwareSwitchRow(
+                title = "Master Audio Capture",
+                subtitle = "Record synchronized multi-channel audio track.",
+                checked = ac.enabled,
+                accentColor = ScopeEmerald,
+                onCheckedChange = { on -> onUpdateAudio { c -> c.copy(enabled = on) } }
+            )
+            CinemaHardwareSwitchRow(
+                title = "Audio-Only Field Recorder",
+                subtitle = "Capture standalone ${ac.format.label} via AudioRecord.",
+                checked = ac.audioOnlyMode,
+                accentColor = CinemaAmber,
+                onCheckedChange = { on -> onUpdateAudio { c -> c.copy(audioOnlyMode = on) } }
+            )
 
-            SectionHeader("Detected Audio Inputs", "${audioInputs.size} Source(s)")
+            SectionHeader("ROUTED INPUT TRANSDUCERS", "${audioInputs.size} ACTIVE")
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 audioInputs.forEach { dev ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = "${dev.typeLabel}: ${dev.name.take(14)}",
                         selected = ac.selectedDeviceId == dev.id || (ac.selectedDeviceId == null && !dev.isExternal),
-                        onClick = { onUpdateAudio { it.copy(selectedDeviceId = dev.id) } },
-                        label = { Text("${dev.typeLabel}: ${dev.name.take(14)}") }
+                        onClick = { onUpdateAudio { it.copy(selectedDeviceId = dev.id) } }
                     )
                 }
             }
@@ -880,47 +1069,218 @@ fun AudioProSheet(
                 UnsupportedReasonBanner("Bluetooth microphone active — expect wireless latency and reduced bandwidth vs USB/wired mics.")
             }
 
-            SectionHeader("Audio Format & Sample Rate", "${ac.sampleRate / 1000} kHz")
+            SectionHeader("CODEC & SAMPLE CLOCK", "${ac.sampleRate / 1000} kHz")
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 AudioFormatType.entries.forEach { fmt ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = fmt.label,
                         selected = ac.format == fmt,
-                        onClick = { onUpdateAudio { it.copy(format = fmt) } },
-                        label = { Text(fmt.label) }
+                        onClick = { onUpdateAudio { it.copy(format = fmt) } }
                     )
                 }
                 state.supportedSampleRates.forEach { rate ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = "${rate / 1000f}kHz".replace(".0", ""),
                         selected = ac.sampleRate == rate,
-                        onClick = { onUpdateAudio { it.copy(sampleRate = rate) } },
-                        label = { Text("${rate / 1000f}kHz".replace(".0", "")) }
+                        onClick = { onUpdateAudio { it.copy(sampleRate = rate) } }
                     )
                 }
             }
 
-            SectionHeader("Input Gain", "${String.format("%.1fx", ac.gainMultiplier)}")
-            Slider(
+            CinemaPrecisionFader(
+                label = "Preamp Input Gain",
                 value = ac.gainMultiplier,
-                onValueChange = { g -> onUpdateAudio { it.copy(gainMultiplier = g) } },
-                valueRange = 0.25f..3.0f
+                valueRange = 0.25f..3.0f,
+                accentColor = ScopeEmerald,
+                formatValue = { String.format("%.2fx", it) },
+                onValueChange = { g -> onUpdateAudio { it.copy(gainMultiplier = g) } }
             )
 
             FlowToggleRow(
                 items = listOf(
-                    Triple("Stereo", ac.stereoEnabled) { onUpdateAudio { it.copy(stereoEnabled = !it.stereoEnabled) } },
-                    Triple("Wind Filter", ac.windNoiseReduction) { onUpdateAudio { it.copy(windNoiseReduction = !it.windNoiseReduction) } },
-                    Triple("Noise Suppress", ac.noiseSuppression) { onUpdateAudio { it.copy(noiseSuppression = !it.noiseSuppression) } },
-                    Triple("HP Monitor", ac.headphoneMonitoring && headphoneConnected) {
+                    Triple("STEREO", ac.stereoEnabled) { onUpdateAudio { it.copy(stereoEnabled = !it.stereoEnabled) } },
+                    Triple("WIND HPF", ac.windNoiseReduction) { onUpdateAudio { it.copy(windNoiseReduction = !it.windNoiseReduction) } },
+                    Triple("NOISE SUPP", ac.noiseSuppression) { onUpdateAudio { it.copy(noiseSuppression = !it.noiseSuppression) } },
+                    Triple("HP MONITOR", ac.headphoneMonitoring && headphoneConnected) {
                         if (headphoneConnected) onUpdateAudio { it.copy(headphoneMonitoring = !it.headphoneMonitoring) }
                     }
                 )
             )
+
+            CinemaHardwareButton(
+                label = "PLAY 1 kHz (-12 dBFS) CALIBRATION TONE",
+                selected = false,
+                accentColor = OpticalCyan,
+                onClick = onPlayCalibrationTone,
+                modifier = Modifier.fillMaxWidth()
+            )
+
             if (!headphoneConnected) {
-                Text("Connect wired, USB, or Bluetooth headphones to enable live headphone monitoring.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
+                Text(
+                    "Connect wired, USB, or Bluetooth headphones for zero-latency live monitoring.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SteelMuted
+                )
             }
+        }
+    }
+}
+
+@Composable
+fun SlateProductionSheet(
+    slate: SlateConfig,
+    onUpdateSlate: ((SlateConfig) -> SlateConfig) -> Unit,
+    onIncrementTake: () -> Unit,
+    onPlaySyncBeep: () -> Unit,
+    onClose: () -> Unit
+) {
+    ControlSheetContainer(title = "DIGITAL PRODUCTION SLATE & CLAPPER", onClose = onClose) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Live Slate Preview Banner
+            CinemaMachinedContainer(accentColor = CinemaAmber) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(slate.productionTitle, style = MaterialTheme.typography.labelMedium, color = CinemaAmber)
+                        Text(slate.formattedTag, style = MaterialTheme.typography.titleMedium, color = TungstenWhite)
+                    }
+                    Text(
+                        text = "REEL ${slate.reel} • ${slate.shot}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = OpticalCyan
+                    )
+                }
+            }
+
+            SectionHeader("CAMERA UNIT ID", slate.cameraId)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("A-CAM", "B-CAM", "C-CAM", "D-CAM").forEach { cam ->
+                    CinemaHardwareButton(
+                        label = cam,
+                        selected = slate.cameraId == cam,
+                        onClick = { onUpdateSlate { it.copy(cameraId = cam) } }
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = slate.reel,
+                    onValueChange = { r -> onUpdateSlate { it.copy(reel = r.uppercase().take(6)) } },
+                    label = { Text("Reel") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = slate.scene,
+                    onValueChange = { s -> onUpdateSlate { it.copy(scene = s.uppercase().take(8)) } },
+                    label = { Text("Scene") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = slate.shot,
+                    onValueChange = { sh -> onUpdateSlate { it.copy(shot = sh.uppercase().take(8)) } },
+                    label = { Text("Shot") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            SectionHeader("QUICK SHOT TYPE", slate.shot)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("WS", "MS", "MCU", "CU", "ECU", "OTS", "INS", "EST").forEach { type ->
+                    CinemaHardwareButton(
+                        label = type,
+                        selected = slate.shot == type,
+                        onClick = { onUpdateSlate { it.copy(shot = type) } }
+                    )
+                }
+            }
+
+            SectionHeader("TAKE COUNTER", "TAKE ${slate.take.toString().padStart(2, '0')}")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                CinemaHardwareButton(
+                    label = "- TAKE",
+                    selected = false,
+                    enabled = slate.take > 1,
+                    onClick = { onUpdateSlate { it.copy(take = (it.take - 1).coerceAtLeast(1)) } },
+                    modifier = Modifier.weight(1f)
+                )
+                CinemaHardwareButton(
+                    label = "+ TAKE",
+                    selected = true,
+                    accentColor = CinemaAmber,
+                    onClick = onIncrementTake,
+                    modifier = Modifier.weight(1f)
+                )
+                CinemaHardwareButton(
+                    label = "RESET T01",
+                    selected = false,
+                    accentColor = OpticalCyan,
+                    onClick = { onUpdateSlate { it.copy(take = 1) } },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            OutlinedTextField(
+                value = slate.productionTitle,
+                onValueChange = { t -> onUpdateSlate { it.copy(productionTitle = t.uppercase().take(24)) } },
+                label = { Text("Production Title") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = slate.director,
+                onValueChange = { d -> onUpdateSlate { it.copy(director = d.take(32)) } },
+                label = { Text("Director / DOP (Optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            CinemaHardwareSwitchRow(
+                title = "Auto-Increment Take After Clip",
+                subtitle = "Automatically advances take number when recording completes.",
+                checked = slate.autoIncrementTake,
+                accentColor = ScopeEmerald,
+                onCheckedChange = { on -> onUpdateSlate { it.copy(autoIncrementTake = on) } }
+            )
+            CinemaHardwareSwitchRow(
+                title = "Visual Clapper Pre-Roll (1.1s)",
+                subtitle = "Flashes digital slate overlay on viewfinder at start of REC.",
+                checked = slate.visualSlatePreRoll,
+                accentColor = CinemaAmber,
+                onCheckedChange = { on -> onUpdateSlate { it.copy(visualSlatePreRoll = on) } }
+            )
+            CinemaHardwareSwitchRow(
+                title = "1 kHz Sync Beep on REC Start",
+                subtitle = "Emits crisp 240ms marker tone for multi-cam audio sync.",
+                checked = slate.syncBeepEnabled,
+                accentColor = OpticalCyan,
+                onCheckedChange = { on -> onUpdateSlate { it.copy(syncBeepEnabled = on) } }
+            )
+
+            CinemaHardwareButton(
+                label = "TEST SYNC BEEP NOW",
+                selected = false,
+                accentColor = OpticalCyan,
+                onClick = onPlaySyncBeep,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }
@@ -947,18 +1307,21 @@ fun LiveStreamAndRemoteSheet(
     var peerIp by remember { mutableStateOf(remoteState.peerHostAddress) }
     var peerPin by remember { mutableStateOf(remoteState.peerPairingPin) }
 
-    ControlSheetContainer(title = "Live Stream & Multi-Cam LAN", onClose = onClose) {
+    ControlSheetContainer(title = "RTMP BROADCAST & MULTI-CAM SYNC", onClose = onClose) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "RTMP LIVE STREAM",
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    label = { Text("RTMP Live Stream") }
+                    modifier = Modifier.weight(1f)
                 )
-                FilterChip(
+                CinemaHardwareButton(
+                    label = "WI-FI MULTI-CAM (${remoteState.connectedPeers})",
                     selected = selectedTab == 1,
+                    accentColor = OpticalCyan,
                     onClick = { selectedTab = 1 },
-                    label = { Text("Wi-Fi Multi-Cam (${remoteState.connectedPeers})") }
+                    modifier = Modifier.weight(1f)
                 )
             }
 
@@ -984,24 +1347,24 @@ fun LiveStreamAndRemoteSheet(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = "YOUTUBE LIVE",
                             selected = rtmpUrl.contains("youtube"),
-                            onClick = { rtmpUrl = "rtmp://a.rtmp.youtube.com/live2" },
-                            label = { Text("YouTube Live") }
+                            onClick = { rtmpUrl = "rtmp://a.rtmp.youtube.com/live2" }
                         )
-                        FilterChip(
+                        CinemaHardwareButton(
+                            label = "TWITCH",
                             selected = rtmpUrl.contains("twitch"),
-                            onClick = { rtmpUrl = "rtmp://live.twitch.tv/app" },
-                            label = { Text("Twitch") }
+                            onClick = { rtmpUrl = "rtmp://live.twitch.tv/app" }
                         )
                         streamProfiles.forEach { prof ->
-                            FilterChip(
+                            CinemaHardwareButton(
+                                label = prof.name,
                                 selected = rtmpUrl == prof.rtmpUrl,
                                 onClick = {
                                     rtmpUrl = prof.rtmpUrl
                                     bitrateKbps = prof.bitrateKbps
-                                },
-                                label = { Text(prof.name) }
+                                }
                             )
                         }
                     }
@@ -1021,19 +1384,22 @@ fun LiveStreamAndRemoteSheet(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    SectionHeader("Stream Bitrate", "$bitrateKbps kbps")
+                    SectionHeader("STREAM ENCODE BITRATE", "$bitrateKbps kbps")
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(2500, 4500, 6500, 10000).forEach { kbps ->
-                            FilterChip(
+                            CinemaHardwareButton(
+                                label = "${kbps / 1000f}M",
                                 selected = bitrateKbps == kbps,
-                                onClick = { bitrateKbps = kbps },
-                                label = { Text("${kbps / 1000f}M") }
+                                onClick = { bitrateKbps = kbps }
                             )
                         }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
+                        CinemaHardwareButton(
+                            label = if (rtmpState.status == RtmpStreamStatus.LIVE) "STOP STREAM" else "GO LIVE (RTMP)",
+                            selected = rtmpState.status == RtmpStreamStatus.LIVE,
+                            accentColor = if (rtmpState.status == RtmpStreamStatus.LIVE) TallyCrimson else CinemaAmber,
                             onClick = {
                                 if (rtmpState.status == RtmpStreamStatus.LIVE || rtmpState.status == RtmpStreamStatus.CONNECTING) {
                                     onStopRtmp()
@@ -1041,18 +1407,14 @@ fun LiveStreamAndRemoteSheet(
                                     onStartRtmp(rtmpUrl, streamKey, bitrateKbps)
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (rtmpState.status == RtmpStreamStatus.LIVE) TallyCrimson else CinemaAmber
-                            ),
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Text(if (rtmpState.status == RtmpStreamStatus.LIVE) "Stop Stream" else "Go Live (RTMP)")
-                        }
-                        OutlinedButton(
+                        )
+                        CinemaHardwareButton(
+                            label = "SAVE PROFILE",
+                            selected = false,
+                            accentColor = OpticalCyan,
                             onClick = { onSaveStreamProfile("Custom ${bitrateKbps / 1000}M", "RTMP", rtmpUrl, bitrateKbps) }
-                        ) {
-                            Text("Save")
-                        }
+                        )
                     }
                 } else {
                     Text(
@@ -1062,12 +1424,13 @@ fun LiveStreamAndRemoteSheet(
                     )
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(
+                        CinemaHardwareButton(
+                            label = if (remoteState.isHostRunning) "STOP LAN HOST" else "START CAMERA HOST",
+                            selected = remoteState.isHostRunning,
+                            accentColor = ScopeEmerald,
                             onClick = { if (remoteState.isHostRunning) onStopRemoteHost() else onStartRemoteHost() },
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Text(if (remoteState.isHostRunning) "Stop LAN Host" else "Start Camera Host")
-                        }
+                        )
                         if (remoteState.isHostRunning) {
                             Text(
                                 text = "PIN ${remoteState.pairingPin}",
@@ -1118,7 +1481,7 @@ fun LiveStreamAndRemoteSheet(
                     }
 
                     HorizontalDivider(color = CinemaBorder)
-                    SectionHeader("Connect to Peer Camera (Controller)", if (remoteState.peerConnected) "Offset ${remoteState.clockOffsetMs}ms" else "Disconnected")
+                    SectionHeader("PAIR PEER CAMERA (CONTROLLER)", if (remoteState.peerConnected) "Offset ${remoteState.clockOffsetMs}ms" else "DISCONNECTED")
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedTextField(
                             value = peerIp,
@@ -1135,13 +1498,14 @@ fun LiveStreamAndRemoteSheet(
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    Button(
-                        onClick = { onConnectRemotePeer(peerIp, peerPin) },
+                    CinemaHardwareButton(
+                        label = "PAIR & SYNC NTP CLOCK",
+                        selected = remoteState.peerConnected,
                         enabled = peerIp.isNotBlank() && peerPin.length >= 4,
+                        accentColor = OpticalCyan,
+                        onClick = { onConnectRemotePeer(peerIp, peerPin) },
                         modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Pair & Sync NTP Clock")
-                    }
+                    )
 
                     if (remoteState.peerConnected) {
                         Text(
@@ -1150,9 +1514,9 @@ fun LiveStreamAndRemoteSheet(
                             color = ScopeEmerald
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Button(onClick = { onSendRemoteCommand("RECORD") }, modifier = Modifier.weight(1f)) { Text("Remote REC") }
-                            OutlinedButton(onClick = { onSendRemoteCommand("STOP") }, modifier = Modifier.weight(1f)) { Text("Stop") }
-                            OutlinedButton(onClick = { onSendRemoteCommand("PHOTO") }, modifier = Modifier.weight(1f)) { Text("Photo") }
+                            CinemaHardwareButton(label = "REMOTE REC", selected = false, accentColor = TallyCrimson, onClick = { onSendRemoteCommand("RECORD") }, modifier = Modifier.weight(1f))
+                            CinemaHardwareButton(label = "STOP", selected = false, onClick = { onSendRemoteCommand("STOP") }, modifier = Modifier.weight(1f))
+                            CinemaHardwareButton(label = "PHOTO", selected = false, accentColor = OpticalCyan, onClick = { onSendRemoteCommand("PHOTO") }, modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -1168,12 +1532,9 @@ fun AiAssistSheet(
     onApplyKelvin: () -> Unit,
     onClose: () -> Unit
 ) {
-    ControlSheetContainer(title = "On-Device AI Scene Assist", onClose = onClose) {
+    ControlSheetContainer(title = "OFFLINE SCENE TELEMETRY ASSIST", onClose = onClose) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = CinemaSlate),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            CinemaMachinedContainer(accentColor = OpticalCyan) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(insight.sceneLabel, style = MaterialTheme.typography.titleMedium, color = CinemaAmber)
                     Text("Composition: ${insight.compositionNote}", style = MaterialTheme.typography.bodySmall, color = TungstenWhite)
@@ -1187,23 +1548,25 @@ fun AiAssistSheet(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onApplyEv,
+                CinemaHardwareButton(
+                    label = if (insight.suggestedEvDelta == 0f) "EV BALANCED" else "APPLY ${String.format("%+.1f EV", insight.suggestedEvDelta)}",
+                    selected = insight.suggestedEvDelta != 0f,
                     enabled = insight.suggestedEvDelta != 0f,
+                    accentColor = CinemaAmber,
+                    onClick = onApplyEv,
                     modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        if (insight.suggestedEvDelta == 0f) "EV Balanced"
-                        else "Apply ${String.format("%+.1f EV", insight.suggestedEvDelta)}"
-                    )
-                }
-                OutlinedButton(onClick = onApplyKelvin, modifier = Modifier.weight(1f)) {
-                    Text("Apply ${insight.suggestedKelvin}K WB")
-                }
+                )
+                CinemaHardwareButton(
+                    label = "APPLY ${insight.suggestedKelvin}K WB",
+                    selected = false,
+                    accentColor = OpticalCyan,
+                    onClick = onApplyKelvin,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             Text(
-                text = "100% offline frame & sensor analysis. Manual ISO, shutter, focus, and WB remain untouched unless you tap an action above.",
+                text = "100% offline frame & sensor analysis. Manual ISO, shutter, focus, and WB remain untouched unless triggered.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SteelMuted
             )
@@ -1222,15 +1585,19 @@ fun SmartObjectLockSheet(
     val cfg = state.smartTrackingConfig
     val subj = state.trackedSubject
 
-    ControlSheetContainer(title = "Smart Object Lock & Tracking", onClose = onClose) {
+    ControlSheetContainer(title = "SMART OBJECT LOCK & GIMBAL EIS", onClose = onClose) {
         Column(
             modifier = Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Live Status & Hardware Capability Summary Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = CinemaSlate),
-                modifier = Modifier.fillMaxWidth()
+            CinemaMachinedContainer(
+                accentColor = when {
+                    !cfg.enabled -> CinemaBorder
+                    subj.status == TrackingStatus.LOST -> TallyCrimson
+                    subj.status == TrackingStatus.OCCLUDED -> CinemaAmber
+                    subj.status == TrackingStatus.LOCKED || subj.status == TrackingStatus.MANUAL_HOLD -> ScopeEmerald
+                    else -> OpticalCyan
+                }
             ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
@@ -1250,7 +1617,7 @@ fun SmartObjectLockSheet(
                             }
                         )
                         Text(
-                            text = if (subj.aiLatencyMs > 0L) "${subj.aiLatencyMs}ms • ${(subj.aiScaleFactor * 100).roundToInt()}%" else "Ready",
+                            text = if (subj.aiLatencyMs > 0L) "${subj.aiLatencyMs}ms • ${(subj.aiScaleFactor * 100).roundToInt()}%" else "READY",
                             style = MaterialTheme.typography.labelSmall,
                             color = OpticalCyan
                         )
@@ -1270,125 +1637,104 @@ fun SmartObjectLockSheet(
                 }
             }
 
-            // Master Toggles
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Smart Object Tracking", style = MaterialTheme.typography.titleSmall)
-                    Text("Tap any person, face, or object in preview to lock.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
-                }
-                Switch(
-                    checked = cfg.enabled,
-                    onCheckedChange = { on -> onUpdateTracking { it.copy(enabled = on) } },
-                    modifier = Modifier.testTag("smart_tracking_switch")
-                )
-            }
+            CinemaHardwareSwitchRow(
+                title = "Smart Object Tracking",
+                subtitle = "Tap any person, face, or object in preview to lock.",
+                checked = cfg.enabled,
+                accentColor = ScopeEmerald,
+                onCheckedChange = { on -> onUpdateTracking { it.copy(enabled = on) } },
+                modifier = Modifier.testTag("smart_tracking_switch")
+            )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto Center Lock", style = MaterialTheme.typography.titleSmall)
-                    Text("Smoothly keeps tracked subject centered in frame.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
-                }
-                Switch(
-                    checked = cfg.centerLockEnabled,
-                    onCheckedChange = { on -> onUpdateTracking { it.copy(centerLockEnabled = on) } },
-                    enabled = cfg.enabled
-                )
-            }
+            CinemaHardwareSwitchRow(
+                title = "Auto Center Lock",
+                subtitle = "Smoothly keeps tracked subject centered in frame.",
+                checked = cfg.centerLockEnabled,
+                enabled = cfg.enabled,
+                accentColor = CinemaAmber,
+                onCheckedChange = { on -> onUpdateTracking { it.copy(centerLockEnabled = on) } }
+            )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Preserve Original Video (Preview Only)", style = MaterialTheme.typography.titleSmall)
-                    Text("Off = apply Center Lock & EIS crop to recorded MP4.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
-                }
-                Switch(
-                    checked = cfg.preserveOriginalVideo,
-                    onCheckedChange = { on -> onUpdateTracking { it.copy(preserveOriginalVideo = on) } },
-                    enabled = cfg.enabled
-                )
-            }
+            CinemaHardwareSwitchRow(
+                title = "Preserve Original Video (Preview Only)",
+                subtitle = "OFF = apply Center Lock & EIS crop to recorded MP4.",
+                checked = cfg.preserveOriginalVideo,
+                enabled = cfg.enabled,
+                accentColor = OpticalCyan,
+                onCheckedChange = { on -> onUpdateTracking { it.copy(preserveOriginalVideo = on) } }
+            )
 
-            // Tracking Modes
-            SectionHeader("Tracking Mode", cfg.mode.label)
+            SectionHeader("TRACKING TARGET MODE", cfg.mode.label)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 TrackingMode.entries.forEach { tm ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = tm.label,
                         selected = cfg.mode == tm,
-                        onClick = { onUpdateTracking { it.copy(mode = tm) } },
-                        label = { Text(tm.label) }
+                        onClick = { onUpdateTracking { it.copy(mode = tm) } }
                     )
                 }
             }
 
-            // Stabilization Level
-            SectionHeader("Intelligent Stabilization", cfg.stabilizationLevel.label)
+            SectionHeader("GYRO STABILIZATION", cfg.stabilizationLevel.label)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StabilizationLevel.entries.forEach { lvl ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = lvl.label.uppercase(),
                         selected = cfg.stabilizationLevel == lvl,
-                        onClick = { onUpdateTracking { it.copy(stabilizationLevel = lvl) } },
-                        label = { Text(lvl.label) }
+                        onClick = { onUpdateTracking { it.copy(stabilizationLevel = lvl) } }
                     )
                 }
             }
 
-            // Tracking Speed
-            SectionHeader("Tracking Speed", cfg.trackingSpeed.label)
+            SectionHeader("FOLLOW RESPONSE", cfg.trackingSpeed.label)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TrackingSpeed.entries.forEach { spd ->
-                    FilterChip(
+                    CinemaHardwareButton(
+                        label = spd.label.uppercase(),
                         selected = cfg.trackingSpeed == spd,
-                        onClick = { onUpdateTracking { it.copy(trackingSpeed = spd) } },
-                        label = { Text(spd.label) }
+                        onClick = { onUpdateTracking { it.copy(trackingSpeed = spd) } }
                     )
                 }
             }
 
-            // Sensitivity & Dead-Zone Sliders
-            SectionHeader("Tracking Sensitivity", "${(cfg.sensitivity * 100).roundToInt()}%")
-            Slider(
+            CinemaPrecisionFader(
+                label = "Tracking Sensitivity",
                 value = cfg.sensitivity,
-                onValueChange = { s -> onUpdateTracking { it.copy(sensitivity = s) } },
-                valueRange = 0.25f..1.0f
+                valueRange = 0.25f..1.0f,
+                accentColor = ScopeEmerald,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { s -> onUpdateTracking { it.copy(sensitivity = s) } }
             )
 
-            SectionHeader("Center Dead-Zone Radius", "${(cfg.deadZoneRadius * 100).roundToInt()}%")
-            Slider(
+            CinemaPrecisionFader(
+                label = "Center Dead-Zone Radius",
                 value = cfg.deadZoneRadius,
-                onValueChange = { dz -> onUpdateTracking { it.copy(deadZoneRadius = dz) } },
-                valueRange = 0.02f..0.16f
+                valueRange = 0.02f..0.16f,
+                accentColor = OpticalCyan,
+                formatValue = { "${(it * 100).roundToInt()}%" },
+                onValueChange = { dz -> onUpdateTracking { it.copy(deadZoneRadius = dz) } }
             )
 
-            // Reset & Unlock Buttons
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = onResetFraming,
+                CinemaHardwareButton(
+                    label = "RESET FRAMING",
+                    selected = false,
                     enabled = cfg.enabled,
+                    accentColor = CinemaAmber,
+                    onClick = onResetFraming,
                     modifier = Modifier.weight(1f)
-                ) {
-                    Text("Reset Framing")
-                }
-                OutlinedButton(
-                    onClick = onUnlockSubject,
+                )
+                CinemaHardwareButton(
+                    label = "CLEAR TARGET",
+                    selected = false,
                     enabled = cfg.enabled && subj.rawBox != null,
+                    accentColor = TallyCrimson,
+                    onClick = onUnlockSubject,
                     modifier = Modifier.weight(1f)
-                ) {
-                    Text("Clear Target")
-                }
+                )
             }
         }
     }
@@ -1422,39 +1768,44 @@ fun PresetsManagerSheet(
     var renameTarget by remember { mutableStateOf<CameraPresetEntity?>(null) }
     var renameInput by remember { mutableStateOf("") }
 
-    ControlSheetContainer(title = "Cinema & Photo Presets", onClose = onClose) {
+    ControlSheetContainer(title = "CAMERA PRESETS & SHOW LUT BANK", onClose = onClose) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = newName,
                     onValueChange = { newName = it },
-                    placeholder = { Text("Save current look as...") },
+                    placeholder = { Text("Save current rig setup as...") },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
-                Button(
+                CinemaHardwareButton(
+                    label = "SAVE",
+                    selected = newName.isNotBlank(),
+                    accentColor = CinemaAmber,
                     onClick = {
                         if (newName.isNotBlank()) {
                             onSaveNew(newName)
                             newName = ""
                         }
                     }
-                ) {
-                    Text("Save")
-                }
+                )
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onExportJson, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Default.Share, contentDescription = "Export presets")
-                    Spacer(Modifier.width(4.dp))
-                    Text("Export JSON")
-                }
-                OutlinedButton(onClick = onImportJson, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Default.FileOpen, contentDescription = "Import presets")
-                    Spacer(Modifier.width(4.dp))
-                    Text("Import JSON")
-                }
+                CinemaHardwareButton(
+                    label = "EXPORT JSON",
+                    selected = false,
+                    accentColor = OpticalCyan,
+                    onClick = onExportJson,
+                    modifier = Modifier.weight(1f)
+                )
+                CinemaHardwareButton(
+                    label = "IMPORT JSON",
+                    selected = false,
+                    accentColor = ScopeEmerald,
+                    onClick = onImportJson,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             LazyColumn(
@@ -1462,37 +1813,36 @@ fun PresetsManagerSheet(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 items(presets, key = { it.id }) { preset ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CinemaSlate),
-                        onClick = { onApply(preset) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF0A0E16))
+                            .border(0.8.dp, Color(0xFF283245), RoundedCornerShape(8.dp))
+                            .clickable { onApply(preset) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(preset.name, style = MaterialTheme.typography.titleSmall, color = TungstenWhite)
-                                Text(
-                                    text = "${preset.videoResolution} • ${preset.targetFps}fps • ${preset.codec}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MistGrey
-                                )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(preset.name, style = MaterialTheme.typography.titleSmall, color = TungstenWhite)
+                            Text(
+                                text = "${preset.videoResolution} • ${preset.targetFps}fps • ${preset.codec}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MistGrey
+                            )
+                        }
+                        IconButton(onClick = { onDuplicate(preset) }) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate preset", tint = MistGrey)
+                        }
+                        if (!preset.isBuiltIn) {
+                            IconButton(onClick = {
+                                renameTarget = preset
+                                renameInput = preset.name
+                            }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Rename preset", tint = OpticalCyan)
                             }
-                            IconButton(onClick = { onDuplicate(preset) }) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate preset")
-                            }
-                            if (!preset.isBuiltIn) {
-                                IconButton(onClick = {
-                                    renameTarget = preset
-                                    renameInput = preset.name
-                                }) {
-                                    Icon(Icons.Default.Edit, contentDescription = "Rename preset")
-                                }
-                                IconButton(onClick = { onDelete(preset.id) }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Delete preset", tint = TallyCrimson)
-                                }
+                            IconButton(onClick = { onDelete(preset.id) }) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete preset", tint = TallyCrimson)
                             }
                         }
                     }
@@ -1527,27 +1877,53 @@ private fun ControlSheetContainer(
     onClose: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    Surface(
-        color = Color(0xF010141D),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        tonalElevation = 8.dp,
+    val shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 480.dp)
-            .border(1.dp, CinemaBorder, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+            .heightIn(max = 500.dp)
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xF5131823), Color(0xFA07090E))
+                )
+            )
+            .border(1.dp, Color(0xFF2B3549), shape)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(title, style = MaterialTheme.typography.titleLarge, color = CinemaAmber)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(CinemaAmber)
+                    )
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TungstenWhite
+                    )
+                }
                 IconButton(onClick = onClose, modifier = Modifier.testTag("close_sheet_button")) {
-                    Icon(Icons.Default.Close, contentDescription = "Close panel")
+                    Icon(Icons.Default.Close, contentDescription = "Close panel", tint = MistGrey)
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.5.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(CinemaAmber, CinemaAmber.copy(alpha = 0.25f), Color.Transparent)
+                        )
+                    )
+            )
+            Spacer(Modifier.height(10.dp))
             content()
         }
     }
@@ -1560,8 +1936,8 @@ private fun SectionHeader(title: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, style = MaterialTheme.typography.titleSmall, color = TungstenWhite)
-        Text(value, style = MaterialTheme.typography.labelLarge, color = OpticalCyan)
+        Text(title, style = MaterialTheme.typography.labelLarge, color = TungstenWhite)
+        Text(value, style = MaterialTheme.typography.labelMedium, color = OpticalCyan)
     }
 }
 
@@ -1570,7 +1946,8 @@ private fun UnsupportedReasonBanner(reason: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(CinemaAmberContainer.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+            .background(CinemaAmberContainer.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+            .border(0.8.dp, CinemaAmber.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
             .padding(8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1582,13 +1959,14 @@ private fun UnsupportedReasonBanner(reason: String) {
 
 @Composable
 private fun GradingSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
-    Column {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, style = MaterialTheme.typography.bodySmall, color = MistGrey)
-            Text(String.format("%.2f", value), style = MaterialTheme.typography.labelSmall, color = OpticalCyan)
-        }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
-    }
+    CinemaPrecisionFader(
+        label = label,
+        value = value,
+        valueRange = range,
+        accentColor = OpticalCyan,
+        formatValue = { String.format("%.2f", it) },
+        onValueChange = onChange
+    )
 }
 
 @Composable
@@ -1598,7 +1976,12 @@ private fun FlowToggleRow(items: List<Triple<String, Boolean, () -> Unit>>) {
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         items.forEach { (label, selected, onClick) ->
-            FilterChip(selected = selected, onClick = onClick, label = { Text(label) })
+            CinemaHardwareButton(
+                label = label,
+                selected = selected,
+                accentColor = CinemaAmber,
+                onClick = onClick
+            )
         }
     }
 }

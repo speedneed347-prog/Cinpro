@@ -149,8 +149,11 @@ enum class GridOverlayType(val label: String) {
 enum class FrameGuideType(val label: String, val aspectRatio: Float?) {
     NONE("Full Sensor", null),
     RATIO_16_9("16:9 HD/4K", 16f / 9f),
+    RATIO_1_85("1.85:1 Flat", 1.85f),
+    RATIO_1_66("1.66:1 Euro", 1.66f),
     CINEMASCOPE_235("2.35:1 Scope", 2.35f),
-    ANAMORPHIC_239("2.39:1 Anamorphic", 2.39f),
+    ANAMORPHIC_239("2.39:1 Scope", 2.39f),
+    RATIO_4_5("4:5 Social", 0.8f),
     RATIO_9_16("9:16 Vertical", 9f / 16f),
     RATIO_1_1("1:1 Square", 1f)
 }
@@ -159,7 +162,9 @@ enum class PeakingColor(val label: String, val argb: Long) {
     CYAN("Cyan", 0xFF32D7EE),
     RED("Red", 0xFFFF3B30),
     GREEN("Green", 0xFF30D158),
-    YELLOW("Yellow", 0xFFFFD60A)
+    AMBER("Amber", 0xFFFF9F0A),
+    YELLOW("Yellow", 0xFFFFD60A),
+    WHITE("White", 0xFFF5F7FA)
 }
 
 enum class AudioFormatType(val label: String, val extension: String) {
@@ -409,6 +414,7 @@ data class ManualCameraSettings(
     val focusDistanceDiopters: Float = 0f,
     val rackFocusPointA: Float = 0.0f,
     val rackFocusPointB: Float = 2.5f,
+    val rackFocusPointC: Float = 4.5f,
     val rackFocusDurationMs: Long = 1200L,
     val focusLocked: Boolean = false,
     val aeLocked: Boolean = false,
@@ -465,11 +471,15 @@ data class MonitoringConfig(
     val falseColorEnabled: Boolean = false,
     val focusPeakingEnabled: Boolean = false,
     val focusPeakingColor: PeakingColor = PeakingColor.CYAN,
+    val focusPeakingThreshold: Int = 44,
     val clippingIndicators: Boolean = true,
     val showExposureMeter: Boolean = true,
+    val spotMeterEnabled: Boolean = true,
+    val falseColorLegendVisible: Boolean = true,
     val showAudioMeter: Boolean = true,
     val gridOverlay: GridOverlayType = GridOverlayType.RULE_OF_THIRDS,
     val frameGuide: FrameGuideType = FrameGuideType.NONE,
+    val frameGuideMaskAlpha: Float = 0.72f,
     val anamorphicDeSqueeze: AnamorphicDeSqueeze = AnamorphicDeSqueeze.NONE,
     val centerCrosshair: Boolean = false,
     val levelIndicator: Boolean = true,
@@ -501,9 +511,29 @@ data class ColorGradingConfig(
     val redGain: Float = 1.0f,
     val greenGain: Float = 1.0f,
     val blueGain: Float = 1.0f,
+    val vignetteIntensity: Float = 0f,
+    val filmGrainIntensity: Float = 0f,
+    val halationIntensity: Float = 0f,
     val flipHorizontal: Boolean = false,
     val flipVertical: Boolean = false
 )
+
+data class SlateConfig(
+    val productionTitle: String = "CINEPRO PROD",
+    val cameraId: String = "A-CAM",
+    val reel: String = "001",
+    val scene: String = "01A",
+    val shot: String = "MCU",
+    val take: Int = 1,
+    val autoIncrementTake: Boolean = true,
+    val visualSlatePreRoll: Boolean = false,
+    val syncBeepEnabled: Boolean = false,
+    val director: String = "",
+    val notes: String = ""
+) {
+    val formattedTag: String
+        get() = "$cameraId • SC $scene • TK ${take.toString().padStart(2, '0')}"
+}
 
 data class AudioDeviceInfoUi(
     val id: Int,
@@ -618,5 +648,30 @@ object ShutterPresets {
         val seconds = totalSeconds % 60L
         val frame = ((durationMs % 1000L) * safeFps / 1000L).coerceIn(0, safeFps - 1L)
         return String.format("%02d:%02d:%02d:%02d", hours, minutes, seconds, frame)
+    }
+
+    fun calculateShutterAngleDeg(shutterNs: Long?, fps: Int): Float? {
+        if (shutterNs == null || shutterNs <= 0L || fps <= 0) return null
+        val frameNs = 1_000_000_000.0 / fps.toDouble()
+        return ((shutterNs.toDouble() / frameNs) * 360.0).toFloat().coerceIn(1f, 360f)
+    }
+
+    fun estimateRemainingRecordSeconds(availableBytes: Long, bitrateMbps: Int): Long {
+        if (availableBytes <= 0L) return 0L
+        val safeBytes = (availableBytes - 150L * 1024L * 1024L).coerceAtLeast(0L)
+        val bytesPerSecond = (bitrateMbps.coerceAtLeast(1) * 1_000_000L) / 8L
+        return if (bytesPerSecond > 0L) safeBytes / bytesPerSecond else 0L
+    }
+
+    fun formatRemainingTime(seconds: Long): String {
+        if (seconds <= 0L) return "0m"
+        val hrs = seconds / 3600L
+        val mins = (seconds % 3600L) / 60L
+        val secs = seconds % 60L
+        return when {
+            hrs > 0 -> String.format("%dh %02dm", hrs, mins)
+            mins > 0 -> String.format("%dm %02ds", mins, secs)
+            else -> String.format("%ds", secs)
+        }
     }
 }

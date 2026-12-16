@@ -55,6 +55,8 @@ data class CameraUiState(
     val portraitConfig: PortraitConfig = PortraitConfig(),
     val smartTrackingConfig: SmartTrackingConfig = SmartTrackingConfig(),
     val trackedSubject: TrackedSubjectState = TrackedSubjectState(),
+    val slateConfig: SlateConfig = SlateConfig(),
+    val isSlateOverlayVisible: Boolean = false,
     val telemetry: LiveTelemetry = LiveTelemetry(),
     val availableLuts: List<CubeLut3D> = LutEngine.builtInLuts,
     val presets: List<CameraPresetEntity> = emptyList(),
@@ -547,6 +549,10 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun runRackFocus(toPointB: Boolean) {
+        runRackFocusCue(if (toPointB) 'B' else 'A')
+    }
+
+    fun runRackFocusCue(cue: Char) {
         val profile = _uiState.value.activeProfile
         if (profile?.supportsManualFocus != true) {
             showBanner("Rack Focus requires Camera2 Manual Focus support")
@@ -559,10 +565,14 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         rackFocusJob?.cancel()
         val settings = _uiState.value.manualSettings
         val startD = settings.focusDistanceDiopters
-        val endD = (if (toPointB) settings.rackFocusPointB else settings.rackFocusPointA)
-            .coerceIn(0f, profile.minimumFocusDistanceDiopters)
+        val targetRaw = when (cue) {
+            'A' -> settings.rackFocusPointA
+            'B' -> settings.rackFocusPointB
+            else -> settings.rackFocusPointC
+        }
+        val endD = targetRaw.coerceIn(0f, profile.minimumFocusDistanceDiopters)
         val duration = settings.rackFocusDurationMs.coerceIn(300L, 5000L)
-        val steps = 24
+        val steps = 28
         val stepDelay = duration / steps
         rackFocusJob = viewModelScope.launch {
             _uiState.update { it.copy(isRackFocusing = true) }
@@ -647,7 +657,21 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             g.temperature != 0f || g.tint != 0f || g.highlights != 0f || g.shadows != 0f ||
             g.lift != 0f || g.gamma != 1f || g.gain != 1f || g.redGain != 1f ||
             g.greenGain != 1f || g.blueGain != 1f || g.sharpness > 0f ||
+            g.vignetteIntensity > 0f || g.filmGrainIntensity > 0f || g.halationIntensity > 0f ||
             g.flipHorizontal || g.flipVertical
+    }
+
+    fun updateSlateConfig(transform: (SlateConfig) -> SlateConfig) {
+        _uiState.update { it.copy(slateConfig = transform(it.slateConfig)) }
+    }
+
+    fun incrementSlateTake() {
+        _uiState.update { it.copy(slateConfig = it.slateConfig.copy(take = it.slateConfig.take + 1)) }
+    }
+
+    fun playAudioCalibrationTone() {
+        container.audioEngine.playCalibrationTone1Khz()
+        showBanner("Playing 1 kHz (-12 dBFS) calibration tone")
     }
 
     fun updateAudioConfig(transform: (AudioConfig) -> AudioConfig) {
@@ -917,6 +941,16 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
 
         playRecordingCueTone(true)
+        if (s.slateConfig.syncBeepEnabled) {
+            container.audioEngine.playCalibrationTone1Khz(durationMs = 240)
+        }
+        if (s.slateConfig.visualSlatePreRoll) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isSlateOverlayVisible = true) }
+                delay(1100L)
+                _uiState.update { it.copy(isSlateOverlayVisible = false) }
+            }
+        }
         recordingStartTimecode = ShutterPresets.formatTimecode(System.currentTimeMillis() % 86_400_000L, s.videoConfig.targetFps)
         if (s.videoConfig.proxyRecordingEnabled) {
             isProxyActiveForSession = container.proxyEngine.startProxySession(
@@ -1455,9 +1489,10 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             )
         )
         if (isVideo) {
+            val slate = s.slateConfig
             container.database.productionDao().insertSession(
                 RecordingSessionEntity(
-                    clipName = "Clip_${tc.replace(":", "")}",
+                    clipName = "${slate.cameraId}_SC${slate.scene}_TK${slate.take.toString().padStart(2, '0')}_${tc.replace(":", "")}",
                     startTimecode = recordingStartTimecode,
                     endTimecode = tc,
                     primaryUri = uri.toString(),
@@ -1466,6 +1501,9 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                     durationMs = t.recordingDurationMs
                 )
             )
+            if (slate.autoIncrementTake) {
+                _uiState.update { it.copy(slateConfig = it.slateConfig.copy(take = it.slateConfig.take + 1)) }
+            }
         }
     }
 

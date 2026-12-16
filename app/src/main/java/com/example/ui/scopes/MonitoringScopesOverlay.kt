@@ -37,6 +37,9 @@ fun ViewfinderMonitoringOverlay(
     portraitBlurIntensity: Float,
     smartTrackingConfig: SmartTrackingConfig = SmartTrackingConfig(),
     trackedSubject: TrackedSubjectState = TrackedSubjectState(),
+    slateConfig: SlateConfig = SlateConfig(),
+    isSlateOverlayVisible: Boolean = false,
+    fps: Int = 24,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -69,22 +72,23 @@ fun ViewfinderMonitoringOverlay(
             val w = size.width
             val h = size.height
 
-            // Frame Aspect Ratio Guides (letterbox/pillarbox mask)
+            // Frame Aspect Ratio Guides (adjustable matte opacity + corner ticks)
             val targetAspect = monitoringConfig.frameGuide.aspectRatio
             if (targetAspect != null && h > 0f) {
+                val maskColor = Color.Black.copy(alpha = monitoringConfig.frameGuideMaskAlpha.coerceIn(0f, 1f))
                 val viewAspect = w / h
                 if (viewAspect > targetAspect) {
                     val guideW = h * targetAspect
                     val barW = (w - guideW) / 2f
-                    drawRect(Color(0x99000000), Offset.Zero, Size(barW, h))
-                    drawRect(Color(0x99000000), Offset(w - barW, 0f), Size(barW, h))
-                    drawRect(Color(0xAAFFFFFF), Offset(barW, 0f), Size(guideW, h), style = Stroke(2f))
+                    drawRect(maskColor, Offset.Zero, Size(barW, h))
+                    drawRect(maskColor, Offset(w - barW, 0f), Size(barW, h))
+                    drawRect(Color(0xBBFFFFFF), Offset(barW, 0f), Size(guideW, h), style = Stroke(1.5f))
                 } else {
                     val guideH = w / targetAspect
                     val barH = (h - guideH) / 2f
-                    drawRect(Color(0x99000000), Offset.Zero, Size(w, barH))
-                    drawRect(Color(0x99000000), Offset(0f, h - barH), Size(w, barH))
-                    drawRect(Color(0xAAFFFFFF), Offset(0f, barH), Size(w, guideH), style = Stroke(2f))
+                    drawRect(maskColor, Offset.Zero, Size(w, barH))
+                    drawRect(maskColor, Offset(0f, h - barH), Size(w, barH))
+                    drawRect(Color(0xBBFFFFFF), Offset(0f, barH), Size(w, guideH), style = Stroke(1.5f))
                 }
             }
 
@@ -134,13 +138,23 @@ fun ViewfinderMonitoringOverlay(
                 )
             }
 
-            // Center Crosshair
-            if (monitoringConfig.centerCrosshair) {
+            // Center Crosshair & Spot Meter Reticle
+            if (monitoringConfig.centerCrosshair || monitoringConfig.spotMeterEnabled) {
                 val cx = w / 2f
                 val cy = h / 2f
-                val arm = 22f
-                drawLine(Color(0xCCFF9F0A), Offset(cx - arm, cy), Offset(cx + arm, cy), 2.5f)
-                drawLine(Color(0xCCFF9F0A), Offset(cx, cy - arm), Offset(cx, cy + arm), 2.5f)
+                if (monitoringConfig.centerCrosshair) {
+                    val arm = 20f
+                    drawLine(Color(0xCCFF9F0A), Offset(cx - arm, cy), Offset(cx + arm, cy), 2f)
+                    drawLine(Color(0xCCFF9F0A), Offset(cx, cy - arm), Offset(cx, cy + arm), 2f)
+                }
+                if (monitoringConfig.spotMeterEnabled) {
+                    drawCircle(
+                        color = OpticalCyan.copy(alpha = 0.65f),
+                        radius = 16f,
+                        center = Offset(cx, cy),
+                        style = Stroke(1.5f)
+                    )
+                }
             }
 
             // Digital Horizon / Level Indicator
@@ -247,7 +261,7 @@ fun ViewfinderMonitoringOverlay(
             }
         }
 
-        // Honest Digital Tracking / Software Blur Badges
+        // Spot Meter IRE + False Color Legend + Honest Tracking Badges
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -255,6 +269,17 @@ fun ViewfinderMonitoringOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            if (monitoringConfig.spotMeterEnabled) {
+                Text(
+                    text = "SPOT ${frameData.spotIre.toInt()} IRE • AVG ${frameData.averageLumaIre.toInt()} IRE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (frameData.spotIre > 92f) TallyCrimson else OpticalCyan,
+                    modifier = Modifier
+                        .background(Color(0xBB06080C), RoundedCornerShape(4.dp))
+                        .border(0.6.dp, Color(0xFF283144), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
             if (portraitModeActive && !hardwareBokehActive && portraitBlurIntensity > 0.02f) {
                 Text(
                     text = "SOFTWARE PORTRAIT BLUR",
@@ -288,6 +313,75 @@ fun ViewfinderMonitoringOverlay(
                 )
             }
         }
+
+        // False Color Broadcast IRE Scale Legend
+        if (monitoringConfig.falseColorEnabled && monitoringConfig.falseColorLegendVisible) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp)
+                    .background(Color(0xD907090E), RoundedCornerShape(6.dp))
+                    .border(0.8.dp, CinemaBorder, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("IRE", style = MaterialTheme.typography.labelSmall, color = MistGrey)
+                FalseColorLegendChip("0", Color(0xFF6E00B4))
+                FalseColorLegendChip("15", Color(0xFF005AFF))
+                FalseColorLegendChip("35", Color(0xFF00C8D2))
+                FalseColorLegendChip("45", Color(0xFF30D158))
+                FalseColorLegendChip("60", Color(0xFFFF96B9))
+                FalseColorLegendChip("80", Color(0xFFFFD60A))
+                FalseColorLegendChip("95+", Color(0xFFFF3B30))
+            }
+        }
+
+        // Visual Digital Slate Pre-Roll Clapper Overlay
+        if (isSlateOverlayVisible) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xE605070B)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .border(2.dp, CinemaAmber, RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0C1018), RoundedCornerShape(10.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = slateConfig.productionTitle.ifBlank { "CINEPRO PRODUCTION" },
+                        style = MaterialTheme.typography.titleLarge,
+                        color = CinemaAmber
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("CAM: ${slateConfig.cameraId}", style = MaterialTheme.typography.labelLarge, color = OpticalCyan)
+                        Text("REEL: ${slateConfig.reel}", style = MaterialTheme.typography.labelLarge, color = TungstenWhite)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("SCENE: ${slateConfig.scene}", style = MaterialTheme.typography.headlineMedium, color = TungstenWhite)
+                        Text("SHOT: ${slateConfig.shot}", style = MaterialTheme.typography.headlineMedium, color = MistGrey)
+                        Text("TAKE: ${slateConfig.take}", style = MaterialTheme.typography.headlineMedium, color = TallyCrimson)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("TC ${telemetry.embeddedTimecode}", style = MaterialTheme.typography.labelMedium, color = ScopeEmerald)
+                        Text("${fps} FPS", style = MaterialTheme.typography.labelMedium, color = MistGrey)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FalseColorLegendChip(label: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Box(modifier = Modifier.size(8.dp).background(color, RoundedCornerShape(2.dp)))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = TungstenWhite)
     }
 }
 

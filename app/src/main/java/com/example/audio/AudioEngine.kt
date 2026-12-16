@@ -483,4 +483,41 @@ class AudioEngine(private val context: Context) {
         audioTrack = null
         _meterState.value = _meterState.value.copy(isMonitoring = false, leftDb = -60f, rightDb = -60f, peakDb = -60f)
     }
+
+    fun playCalibrationTone1Khz(durationMs: Int = 1400) {
+        Thread {
+            runCatching {
+                val sr = 48000
+                val samples = (sr * durationMs) / 1000
+                val pcm = ShortArray(samples)
+                val amp = (32767.0 * 0.251) // -12 dBFS calibration reference level
+                for (i in 0 until samples) {
+                    val angle = 2.0 * Math.PI * 1000.0 * i / sr
+                    pcm[i] = (Math.sin(angle) * amp).toInt().toShort()
+                }
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sr)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep(durationMs.toLong() + 80L)
+                track.stop()
+                track.release()
+            }
+        }.start()
+    }
 }

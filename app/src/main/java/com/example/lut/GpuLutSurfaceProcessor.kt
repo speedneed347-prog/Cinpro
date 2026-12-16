@@ -64,6 +64,11 @@ class GpuLutSurfaceProcessor(
     private var uSharpnessLoc = -1
     private var uFlipLoc = -1
     private var uFrameTransformLoc = -1
+    private var uVignetteLoc = -1
+    private var uFilmGrainLoc = -1
+    private var uHalationLoc = -1
+    private var uFrameSeedLoc = -1
+    private var frameCounter = 0f
 
     private val outputSurfaces = mutableMapOf<SurfaceOutput, Pair<Surface, EGLSurface>>()
     private val texMatrix = FloatArray(16)
@@ -199,6 +204,11 @@ class GpuLutSurfaceProcessor(
             } else {
                 GLES20.glUniform4f(uFrameTransformLoc, 0f, 0f, 1f, 0f)
             }
+            frameCounter = (frameCounter + 1f) % 1000f
+            GLES20.glUniform1f(uVignetteLoc, grading.vignetteIntensity.coerceIn(0f, 1f))
+            GLES20.glUniform1f(uFilmGrainLoc, grading.filmGrainIntensity.coerceIn(0f, 1f))
+            GLES20.glUniform1f(uHalationLoc, grading.halationIntensity.coerceIn(0f, 1f))
+            GLES20.glUniform1f(uFrameSeedLoc, frameCounter * 0.137f)
 
             quadVertices.position(0)
             GLES20.glEnableVertexAttribArray(0)
@@ -288,6 +298,10 @@ class GpuLutSurfaceProcessor(
         uSharpnessLoc = GLES20.glGetUniformLocation(program, "uSharpness")
         uFlipLoc = GLES20.glGetUniformLocation(program, "uFlip")
         uFrameTransformLoc = GLES20.glGetUniformLocation(program, "uFrameTransform")
+        uVignetteLoc = GLES20.glGetUniformLocation(program, "uVignette")
+        uFilmGrainLoc = GLES20.glGetUniformLocation(program, "uFilmGrain")
+        uHalationLoc = GLES20.glGetUniformLocation(program, "uHalation")
+        uFrameSeedLoc = GLES20.glGetUniformLocation(program, "uFrameSeed")
     }
 
     private fun buildProgram(vsSource: String, fsSource: String): Int {
@@ -369,6 +383,10 @@ class GpuLutSurfaceProcessor(
             uniform float uSharpness;
             uniform vec2 uFlip;
             uniform vec4 uFrameTransform;
+            uniform float uVignette;
+            uniform float uFilmGrain;
+            uniform float uHalation;
+            uniform float uFrameSeed;
 
             vec3 sampleLut3D(vec3 color, float size) {
                 float slice = color.b * (size - 1.0);
@@ -447,6 +465,25 @@ class GpuLutSurfaceProcessor(
                 if (uLutEnabled > 0.5) {
                     vec3 lutColor = sampleLut3D(c, uLutSize);
                     c = mix(c, lutColor, uLutIntensity);
+                }
+
+                // Warm cinema halation highlight rolloff
+                if (uHalation > 0.01) {
+                    float hiLuma = smoothstep(0.72, 1.0, dot(c, vec3(0.299, 0.587, 0.114)));
+                    c += vec3(0.22, 0.07, 0.02) * hiLuma * uHalation;
+                }
+
+                // Optical lens vignette
+                if (uVignette > 0.01) {
+                    float d = distance(vScreenCoord, vec2(0.5, 0.5));
+                    float vig = smoothstep(0.35, 0.85, d);
+                    c *= (1.0 - vig * uVignette * 0.72);
+                }
+
+                // Subtle organic 35mm film grain
+                if (uFilmGrain > 0.01) {
+                    float noise = fract(sin(dot(vScreenCoord * (120.0 + uFrameSeed), vec2(12.9898, 78.233))) * 43758.5453);
+                    c += (noise - 0.5) * (uFilmGrain * 0.09);
                 }
 
                 gl_FragColor = vec4(clamp(c, 0.0, 1.0), tex.a);

@@ -253,6 +253,9 @@ class CameraSessionController(
                 colorGrading.greenGain != 1f ||
                 colorGrading.blueGain != 1f ||
                 colorGrading.sharpness > 0f ||
+                colorGrading.vignetteIntensity > 0f ||
+                colorGrading.filmGrainIntensity > 0f ||
+                colorGrading.halationIntensity > 0f ||
                 colorGrading.flipHorizontal ||
                 colorGrading.flipVertical
 
