@@ -145,6 +145,7 @@ fun CameraScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .clip(RoundedCornerShape(0.dp))
                 .pointerInput(state.activeProfile) {
                     detectTransformGestures { _, _, zoom, _ ->
                         val prof = state.activeProfile ?: return@detectTransformGestures
@@ -163,7 +164,7 @@ fun CameraScreen(
             AndroidView(
                 factory = { ctx ->
                     PreviewView(ctx).apply {
-                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                        implementationMode = PreviewView.ImplementationMode.PERFORMANCE
                         scaleType = PreviewView.ScaleType.FIT_CENTER
                         previewViewRef = this
                     }

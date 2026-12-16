@@ -135,12 +135,10 @@ class CameraSessionController(
                 }
             imageAnalysis = analysis
 
-            val hasCamcorderProfiles = com.example.hardware.CameraCapabilityManager.hasCamcorderProfileForCamera(profile.lens.cameraId)
-            val videoCapsSource = if (hasCamcorderProfiles) {
-                Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
-            } else {
-                Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
-            }
+            val hasCamcorderProfiles = com.example.hardware.CameraCapabilityManager.hasCamcorderProfileForCamera(
+                cameraId = profile.lens.cameraId,
+                context = context
+            )
 
             // High-speed Slow Motion Session if supported by hardware & mode == SLOW_MOTION
             if (shootingMode == ShootingMode.SLOW_MOTION && videoConfig.targetFps >= 60 && profile.highSpeedFpsRanges.isNotEmpty() && hasCamcorderProfiles) {
@@ -202,15 +200,19 @@ class CameraSessionController(
             imageCapture = ic
 
             val camInfo = provider.getCameraInfo(finalSelector)
-            val supportedVideoQualities = try {
-                Recorder.getVideoCapabilities(camInfo, videoCapsSource)
-                    .getSupportedQualities(DynamicRange.SDR)
-            } catch (_: Exception) {
+            val supportedVideoQualities = if (hasCamcorderProfiles) {
+                try {
+                    Recorder.getVideoCapabilities(camInfo, Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE)
+                        .getSupportedQualities(DynamicRange.SDR)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } else {
                 emptyList()
             }
 
-            val vc = if (supportedVideoQualities.isNotEmpty()) {
-                val recorder = videoEngine.buildRecorder(videoConfig, useCodecCapabilitiesFallback = !hasCamcorderProfiles)
+            val vc = if (hasCamcorderProfiles && supportedVideoQualities.isNotEmpty()) {
+                val recorder = videoEngine.buildRecorder(videoConfig, useCodecCapabilitiesFallback = false)
                 val vcBuilder = VideoCapture.Builder(recorder)
                 if (videoConfig.hdrEnabled && profile.supports10Bit) {
                     vcBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)

@@ -271,30 +271,37 @@ class CameraCapabilityManager(private val context: Context) {
 
         // Video resolutions via StreamConfigurationMap + CameraX Recorder capabilities
         val videoSizes: List<Size> = streamMap?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
-        val hasCamcorder = hasCamcorderProfileForCamera(cameraId)
-        val cxVideoQualities = cameraInfo?.let {
+        val hasCamcorder = hasCamcorderProfileForCamera(cameraId, streamMap)
+        val cxVideoQualities = if (hasCamcorder && cameraInfo != null) {
             try {
-                val source = if (hasCamcorder) {
+                Recorder.getVideoCapabilities(
+                    cameraInfo,
                     Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
-                } else {
-                    Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
-                }
-                Recorder.getVideoCapabilities(it, source).getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
+                ).getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
             } catch (_: Exception) {
                 emptyList()
             }
-        } ?: emptyList()
+        } else {
+            emptyList()
+        }
+
+        val fallbackPreviewSizes: List<Size> = if (videoSizes.isEmpty()) {
+            streamMap?.getOutputSizes(ImageFormat.PRIVATE)?.toList().orEmpty()
+        } else {
+            emptyList()
+        }
+        val effectiveVideoSizes = videoSizes.ifEmpty { fallbackPreviewSizes }
 
         val supportedVideoRes = mutableListOf<VideoResolution>()
         for (vr in VideoResolution.entries) {
-            val hwHasSize = videoSizes.any { it.width >= vr.width && it.height >= vr.height }
+            val hwHasSize = effectiveVideoSizes.any { it.width >= vr.width && it.height >= vr.height }
             val cxHasQuality = when (vr) {
                 VideoResolution.SD_480P -> cxVideoQualities.contains(Quality.SD) || hwHasSize
                 VideoResolution.HD_720P -> cxVideoQualities.contains(Quality.HD) || hwHasSize
                 VideoResolution.FHD_1080P -> cxVideoQualities.contains(Quality.FHD) || hwHasSize
                 VideoResolution.QHD_1440P -> hwHasSize
                 VideoResolution.UHD_4K -> cxVideoQualities.contains(Quality.UHD) || hwHasSize
-                VideoResolution.UHD_8K -> videoSizes.any { it.width >= 7680 && it.height >= 4320 }
+                VideoResolution.UHD_8K -> effectiveVideoSizes.any { it.width >= 7680 && it.height >= 4320 }
             }
             if (cxHasQuality || hwHasSize) {
                 supportedVideoRes.add(vr)
@@ -519,38 +526,59 @@ class CameraCapabilityManager(private val context: Context) {
     }
 
     companion object {
-        fun hasCamcorderProfileForCamera(cameraId: String): Boolean {
+        fun hasCamcorderProfileForCamera(
+            cameraId: String,
+            streamMap: android.hardware.camera2.params.StreamConfigurationMap? = null,
+            context: Context? = null
+        ): Boolean {
+            // CameraX CapabilitiesByQuality only checks Quality.getSortedQualities():
+            // UHD (2160P), FHD (1080P), HD (720P), SD (480P) — never HIGH/LOW.
             val qualities = intArrayOf(
-                android.media.CamcorderProfile.QUALITY_HIGH,
+                android.media.CamcorderProfile.QUALITY_2160P,
                 android.media.CamcorderProfile.QUALITY_1080P,
                 android.media.CamcorderProfile.QUALITY_720P,
-                android.media.CamcorderProfile.QUALITY_480P,
-                android.media.CamcorderProfile.QUALITY_LOW
+                android.media.CamcorderProfile.QUALITY_480P
             )
-            val idInt = cameraId.toIntOrNull()
+            val idInt = cameraId.toIntOrNull() ?: return false
+            val resolvedMap = streamMap ?: try {
+                val cm = context?.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                cm?.getCameraCharacteristics(cameraId)?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            } catch (_: Exception) {
+                null
+            }
+            val privateSizes = resolvedMap?.getOutputSizes(ImageFormat.PRIVATE)?.toSet().orEmpty()
+
             return try {
+                val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                    .filter { it.isEncoder }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-                        .filter { it.isEncoder }
                     qualities.any { q ->
+                        if (!android.media.CamcorderProfile.hasProfile(idInt, q)) return@any false
                         val ep = android.media.CamcorderProfile.getAll(cameraId, q)
                         val vProfiles = ep?.videoProfiles.orEmpty()
                         vProfiles.isNotEmpty() && vProfiles.any { vp ->
+                            val sizeOk = privateSizes.isEmpty() || privateSizes.contains(Size(vp.width, vp.height))
+                            val mediaType = vp.mediaType
                             vp.width >= 320 && vp.height >= 240 && vp.bitrate > 0 &&
+                                sizeOk && mediaType != null &&
                                 encoders.any { info ->
-                                    info.supportedTypes.any { it.equals(vp.mediaType, ignoreCase = true) } &&
+                                    info.supportedTypes.any { it.equals(mediaType, ignoreCase = true) } &&
                                         runCatching {
-                                            info.getCapabilitiesForType(vp.mediaType)
+                                            info.getCapabilitiesForType(mediaType)
                                                 .videoCapabilities
                                                 ?.isSizeSupported(vp.width, vp.height) == true
                                         }.getOrDefault(false)
                                 }
                         }
                     }
-                } else if (idInt != null) {
-                    qualities.any { q -> android.media.CamcorderProfile.hasProfile(idInt, q) }
                 } else {
-                    false
+                    qualities.any { q ->
+                        if (!android.media.CamcorderProfile.hasProfile(idInt, q)) return@any false
+                        val cp = android.media.CamcorderProfile.get(idInt, q) ?: return@any false
+                        val sizeOk = privateSizes.isEmpty() ||
+                            privateSizes.contains(Size(cp.videoFrameWidth, cp.videoFrameHeight))
+                        sizeOk && cp.videoFrameWidth >= 320 && cp.videoFrameHeight >= 240
+                    }
                 }
             } catch (_: Exception) {
                 false

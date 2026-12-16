@@ -80,6 +80,8 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     private var lastLiveSnapshot: LiveCaptureResultSnapshot? = null
     private val panoramaFrames = mutableListOf<Bitmap>()
     private var timeLapseJob: Job? = null
+    private var fallbackVideoJob: Job? = null
+    private var isFallbackVideoRecording = false
     private var currentRecoveryId: Long? = null
     private var currentSegmentIndex = 1
 
@@ -540,13 +542,76 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        if (isFallbackVideoRecording) {
+            stopFallbackVideoRecording()
+            return
+        }
+
         val vc = container.cameraSessionController.videoCapture
         if (vc == null) {
-            showBanner("Video pipeline not bound for this mode")
+            startFallbackVideoRecording()
             return
         }
         currentSegmentIndex = 1
         startVideoSegment(vc)
+    }
+
+    private fun startFallbackVideoRecording() {
+        val s = _uiState.value
+        val res = s.videoConfig.resolution
+        val started = container.timeLapseEngine.startSession(
+            targetWidth = res.width.coerceAtMost(1280),
+            targetHeight = res.height.coerceAtMost(720),
+            fps = s.videoConfig.targetFps.coerceIn(15, 30),
+            bitrateMbps = s.videoConfig.bitrateMbps
+        )
+        if (!started) {
+            showBanner("Unable to initialize MediaCodec fallback recorder")
+            return
+        }
+        isFallbackVideoRecording = true
+        val startTimeNs = System.nanoTime()
+        monitoringAnalyzer.onRawVideoFrame = { image ->
+            if (isFallbackVideoRecording) {
+                val ptsUs = ((System.nanoTime() - startTimeNs) / 1000L).coerceAtLeast(0L)
+                container.timeLapseEngine.appendYuv420ImageProxy(image, ptsUs)
+            }
+        }
+        _uiState.update {
+            it.copy(telemetry = it.telemetry.copy(isRecording = true, recordingDurationMs = 0L, droppedFrames = 0))
+        }
+        fallbackVideoJob = viewModelScope.launch {
+            val startMs = System.currentTimeMillis()
+            while (isActive && isFallbackVideoRecording) {
+                _uiState.update {
+                    it.copy(telemetry = it.telemetry.copy(recordingDurationMs = System.currentTimeMillis() - startMs))
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private fun stopFallbackVideoRecording() {
+        isFallbackVideoRecording = false
+        monitoringAnalyzer.onRawVideoFrame = null
+        fallbackVideoJob?.cancel()
+        fallbackVideoJob = null
+        val s = _uiState.value
+        viewModelScope.launch {
+            val uri = container.timeLapseEngine.finishAndSaveToMediaStore("CinePro_${s.videoConfig.resolution.label}")
+            _uiState.update {
+                it.copy(
+                    telemetry = it.telemetry.copy(isRecording = false),
+                    lastCapturedUri = uri ?: it.lastCapturedUri
+                )
+            }
+            if (uri != null) {
+                recordCaptureMetadata(uri, isVideo = true)
+                showBanner("Video saved to Movies/CinePro")
+            } else {
+                showBanner("No video frames captured")
+            }
+        }
     }
 
     private fun startVideoSegment(vc: androidx.camera.video.VideoCapture<androidx.camera.video.Recorder>) {
@@ -914,6 +979,10 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        isFallbackVideoRecording = false
+        monitoringAnalyzer.onRawVideoFrame = null
+        fallbackVideoJob?.cancel()
+        timeLapseJob?.cancel()
         container.audioEngine.stopMonitoring()
         container.telemetryMonitor.stopOrientationSensor()
         container.cameraSessionController.release()

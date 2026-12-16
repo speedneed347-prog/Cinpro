@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.camera.core.ImageProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -20,6 +21,7 @@ import java.util.Locale
 
 class TimeLapseMuxerEngine(private val context: Context) {
 
+    private val lock = Any()
     private var codec: MediaCodec? = null
     private var muxer: MediaMuxer? = null
     private var outputFile: File? = null
@@ -29,22 +31,24 @@ class TimeLapseMuxerEngine(private val context: Context) {
     private var width = 1280
     private var height = 720
     private var outputFps = 24
+    private var lastPtsUs = -1L
 
-    fun startSession(targetWidth: Int, targetHeight: Int, fps: Int, bitrateMbps: Int): Boolean {
+    fun startSession(targetWidth: Int, targetHeight: Int, fps: Int, bitrateMbps: Int): Boolean = synchronized(lock) {
         stopAndDiscard()
-        width = (targetWidth / 16) * 16
-        height = (targetHeight / 16) * 16
+        width = ((targetWidth / 16) * 16).coerceAtLeast(320)
+        height = ((targetHeight / 16) * 16).coerceAtLeast(240)
         outputFps = fps.coerceIn(12, 60)
         frameCount = 0L
+        lastPtsUs = -1L
         trackIndex = -1
         muxerStarted = false
 
-        return try {
+        return@synchronized try {
             val file = File(context.cacheDir, "cinepro_tl_${System.currentTimeMillis()}.mp4")
             outputFile = file
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps * 1_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps.coerceIn(2, 50) * 1_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, outputFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
@@ -60,8 +64,8 @@ class TimeLapseMuxerEngine(private val context: Context) {
         }
     }
 
-    fun appendBitmapFrame(bitmap: Bitmap) {
-        val c = codec ?: return
+    fun appendBitmapFrame(bitmap: Bitmap) = synchronized(lock) {
+        val c = codec ?: return@synchronized
         val scaled = if (bitmap.width != width || bitmap.height != height) {
             Bitmap.createScaledBitmap(bitmap, width, height, true)
         } else bitmap
@@ -74,9 +78,32 @@ class TimeLapseMuxerEngine(private val context: Context) {
             val buf = c.getInputBuffer(inIdx)
             if (buf != null) {
                 buf.clear()
-                buf.put(yuv, 0, minOf(yuv.size, buf.remaining()))
+                val copyLen = minOf(yuv.size, buf.remaining())
+                buf.put(yuv, 0, copyLen)
                 val ptsUs = (frameCount * 1_000_000L) / outputFps
-                c.queueInputBuffer(inIdx, 0, yuv.size, ptsUs, 0)
+                lastPtsUs = ptsUs
+                c.queueInputBuffer(inIdx, 0, copyLen, ptsUs, 0)
+                frameCount++
+            }
+        }
+        drainEncoder(endOfStream = false)
+    }
+
+    fun appendYuv420ImageProxy(image: ImageProxy, ptsUs: Long) = synchronized(lock) {
+        val c = codec ?: return@synchronized
+        val planes = image.planes
+        if (planes.size < 3) return@synchronized
+        val safePtsUs = if (ptsUs > lastPtsUs) ptsUs else lastPtsUs + (1_000_000L / outputFps.coerceAtLeast(1))
+        val yuv = yuv420ProxyToScaledNv12(image, width, height)
+        val inIdx = c.dequeueInputBuffer(5_000)
+        if (inIdx >= 0) {
+            val buf = c.getInputBuffer(inIdx)
+            if (buf != null) {
+                buf.clear()
+                val copyLen = minOf(yuv.size, buf.remaining())
+                buf.put(yuv, 0, copyLen)
+                lastPtsUs = safePtsUs
+                c.queueInputBuffer(inIdx, 0, copyLen, safePtsUs, 0)
                 frameCount++
             }
         }
@@ -85,20 +112,24 @@ class TimeLapseMuxerEngine(private val context: Context) {
 
     suspend fun finishAndSaveToMediaStore(prefix: String = "CinePro_TimeLapse"): Uri? =
         withContext(Dispatchers.IO) {
-            val c = codec ?: return@withContext null
-            try {
-                val inIdx = c.dequeueInputBuffer(10_000)
-                if (inIdx >= 0) {
-                    val ptsUs = (frameCount * 1_000_000L) / outputFps
-                    c.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            val file: File?
+            val capturedCount: Long
+            synchronized(lock) {
+                val c = codec ?: return@withContext null
+                try {
+                    val inIdx = c.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val ptsUs = (lastPtsUs.coerceAtLeast(0L)) + (1_000_000L / outputFps.coerceAtLeast(1))
+                        c.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    }
+                    drainEncoder(endOfStream = true)
+                } catch (_: Exception) {
                 }
-                drainEncoder(endOfStream = true)
-            } catch (_: Exception) {
+                file = outputFile
+                capturedCount = frameCount
+                releaseCodecAndMuxer()
             }
-
-            val file = outputFile
-            releaseCodecAndMuxer()
-            if (file == null || !file.exists() || frameCount == 0L) {
+            if (file == null || !file.exists() || capturedCount == 0L) {
                 file?.delete()
                 return@withContext null
             }
@@ -127,7 +158,7 @@ class TimeLapseMuxerEngine(private val context: Context) {
             uri
         }
 
-    fun stopAndDiscard() {
+    fun stopAndDiscard() = synchronized(lock) {
         releaseCodecAndMuxer()
         outputFile?.delete()
         outputFile = null
@@ -175,6 +206,47 @@ class TimeLapseMuxerEngine(private val context: Context) {
                 break
             }
         }
+    }
+
+    private fun yuv420ProxyToScaledNv12(image: ImageProxy, dstW: Int, dstH: Int): ByteArray {
+        val srcW = image.width.coerceAtLeast(1)
+        val srcH = image.height.coerceAtLeast(1)
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        val uvRowStride = uPlane.rowStride
+        val uvPixStride = uPlane.pixelStride
+
+        val out = ByteArray(dstW * dstH * 3 / 2)
+        var yOutIdx = 0
+        var uvOutIdx = dstW * dstH
+        val yCap = yBuf.limit()
+        val uCap = uBuf.limit()
+        val vCap = vBuf.limit()
+
+        for (dy in 0 until dstH) {
+            val sy = (dy * srcH) / dstH
+            val yRowBase = sy * yRowStride
+            val uvRowBase = (sy / 2) * uvRowStride
+            for (dx in 0 until dstW) {
+                val sx = (dx * srcW) / dstW
+                val yIdx = (yRowBase + sx * yPixStride).coerceIn(0, yCap - 1)
+                out[yOutIdx++] = yBuf.get(yIdx)
+                if ((dy and 1) == 0 && (dx and 1) == 0 && uvOutIdx + 1 < out.size) {
+                    val uvIdx = (uvRowBase + (sx / 2) * uvPixStride).coerceIn(0, minOf(uCap, vCap) - 1)
+                    out[uvOutIdx++] = uBuf.get(uvIdx)
+                    out[uvOutIdx++] = vBuf.get(uvIdx)
+                }
+            }
+        }
+        return out
     }
 
     private fun bitmapToNv12(bitmap: Bitmap, w: Int, h: Int): ByteArray {

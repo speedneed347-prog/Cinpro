@@ -45,10 +45,14 @@ class MonitoringAnalyzer(
     private val _frameData = MutableStateFlow(MonitoringFrameData())
     val frameData: StateFlow<MonitoringFrameData> = _frameData.asStateFlow()
 
+    @Volatile
+    var onRawVideoFrame: ((ImageProxy) -> Unit)? = null
+
     private var lastFrameTimestampNs: Long = 0L
 
     override fun analyze(image: ImageProxy) {
         try {
+            onRawVideoFrame?.invoke(image)
             val timestamp = image.imageInfo.timestamp
             if (lastFrameTimestampNs > 0L) {
                 val deltaMs = (timestamp - lastFrameTimestampNs) / 1_000_000L
