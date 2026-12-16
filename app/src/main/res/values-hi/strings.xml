@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">CinePro</string>
+    <string name="app_subtitle">अल्टीमेट प्रोफेशनल सिनेमा कैमरा</string>
+    <string name="mode_simple">सरल</string>
+    <string name="mode_pro">प्रो सिनेमा</string>
+    <string name="perm_camera_title">कैमरा अनुमति आवश्यक है</string>
+    <string name="perm_camera_rationale">लाइव सेंसर फ्रेम, हार्डवेयर जांच और RAW/JPEG फ़ोटो तथा सिनेमा वीडियो कैप्चर करने के लिए CinePro को कैमरा एक्सेस चाहिए।</string>
+    <string name="perm_mic_rationale">माइक्रोफ़ोन अनुमति केवल ऑडियो के साथ वीडियो रिकॉर्डिंग या लाइव dBFS मीटर के लिए मांगी जाती है।</string>
+    <string name="grant_permission">अनुमति दें</string>
+    <string name="open_settings">ऐप सेटिंग्स खोलें</string>
+    <string name="settings_title">CinePro सेटिंग्स</string>
+    <string name="compat_title">हार्डवेयर संगतता रिपोर्ट</string>
+    <string name="hud_show">HUD दिखाएं</string>
+    <string name="hud_hide">HUD छिपाएं</string>
+    <string name="status_offline_only">ऑफ़लाइन-फर्स्ट कैमरा सक्रिय। कोई अनिवार्य खाता या क्लाउड अपलोड नहीं।</string>
+    <string name="live_stream_remote_title">लाइव स्ट्रीम और मल्टी-कैम LAN</string>
+    <string name="ai_assist_title">ऑन-डिवाइस AI दृश्य सहायता</string>
+</resources>

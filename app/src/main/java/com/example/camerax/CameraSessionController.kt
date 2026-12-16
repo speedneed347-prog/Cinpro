@@ -243,7 +243,16 @@ class CameraSessionController(
                 colorGrading.temperature != 0f ||
                 colorGrading.tint != 0f ||
                 colorGrading.highlights != 0f ||
-                colorGrading.shadows != 0f
+                colorGrading.shadows != 0f ||
+                colorGrading.lift != 0f ||
+                colorGrading.gamma != 1f ||
+                colorGrading.gain != 1f ||
+                colorGrading.redGain != 1f ||
+                colorGrading.greenGain != 1f ||
+                colorGrading.blueGain != 1f ||
+                colorGrading.sharpness > 0f ||
+                colorGrading.flipHorizontal ||
+                colorGrading.flipVertical
 
             if (needsGpuProcessing) {
                 val proc = gpuProcessor ?: GpuLutSurfaceProcessor(

@@ -55,6 +55,12 @@ class GpuLutSurfaceProcessor(
     private var uTintLoc = -1
     private var uHighlightsLoc = -1
     private var uShadowsLoc = -1
+    private var uLiftLoc = -1
+    private var uGammaLoc = -1
+    private var uGainLoc = -1
+    private var uRgbGainLoc = -1
+    private var uSharpnessLoc = -1
+    private var uFlipLoc = -1
 
     private val outputSurfaces = mutableMapOf<SurfaceOutput, Pair<Surface, EGLSurface>>()
     private val texMatrix = FloatArray(16)
@@ -168,6 +174,16 @@ class GpuLutSurfaceProcessor(
             GLES20.glUniform1f(uTintLoc, grading.tint)
             GLES20.glUniform1f(uHighlightsLoc, grading.highlights)
             GLES20.glUniform1f(uShadowsLoc, grading.shadows)
+            GLES20.glUniform1f(uLiftLoc, grading.lift)
+            GLES20.glUniform1f(uGammaLoc, grading.gamma.coerceIn(0.4f, 2.2f))
+            GLES20.glUniform1f(uGainLoc, grading.gain.coerceIn(0.5f, 1.8f))
+            GLES20.glUniform3f(uRgbGainLoc, grading.redGain, grading.greenGain, grading.blueGain)
+            GLES20.glUniform1f(uSharpnessLoc, grading.sharpness.coerceIn(0f, 1f))
+            GLES20.glUniform2f(
+                uFlipLoc,
+                if (grading.flipHorizontal) 1f else 0f,
+                if (grading.flipVertical) 1f else 0f
+            )
 
             quadVertices.position(0)
             GLES20.glEnableVertexAttribArray(0)
@@ -250,6 +266,12 @@ class GpuLutSurfaceProcessor(
         uTintLoc = GLES20.glGetUniformLocation(program, "uTint")
         uHighlightsLoc = GLES20.glGetUniformLocation(program, "uHighlights")
         uShadowsLoc = GLES20.glGetUniformLocation(program, "uShadows")
+        uLiftLoc = GLES20.glGetUniformLocation(program, "uLift")
+        uGammaLoc = GLES20.glGetUniformLocation(program, "uGamma")
+        uGainLoc = GLES20.glGetUniformLocation(program, "uGain")
+        uRgbGainLoc = GLES20.glGetUniformLocation(program, "uRgbGain")
+        uSharpnessLoc = GLES20.glGetUniformLocation(program, "uSharpness")
+        uFlipLoc = GLES20.glGetUniformLocation(program, "uFlip")
     }
 
     private fun buildProgram(vsSource: String, fsSource: String): Int {
@@ -324,6 +346,12 @@ class GpuLutSurfaceProcessor(
             uniform float uTint;
             uniform float uHighlights;
             uniform float uShadows;
+            uniform float uLift;
+            uniform float uGamma;
+            uniform float uGain;
+            uniform vec3 uRgbGain;
+            uniform float uSharpness;
+            uniform vec2 uFlip;
 
             vec3 sampleLut3D(vec3 color, float size) {
                 float slice = color.b * (size - 1.0);
@@ -342,11 +370,27 @@ class GpuLutSurfaceProcessor(
             }
 
             void main() {
-                vec4 tex = texture2D(uOesTex, vTexCoord);
+                vec2 uv = vTexCoord;
+                if (uFlip.x > 0.5) uv.x = 1.0 - uv.x;
+                if (uFlip.y > 0.5) uv.y = 1.0 - uv.y;
+                vec4 tex = texture2D(uOesTex, uv);
                 vec3 c = tex.rgb;
 
-                // Exposure
+                // Subtle GPU edge sharpness boost when enabled
+                if (uSharpness > 0.01) {
+                    vec2 step = vec2(0.0015, 0.0015);
+                    vec3 blur = (
+                        texture2D(uOesTex, uv + vec2(step.x, 0.0)).rgb +
+                        texture2D(uOesTex, uv - vec2(step.x, 0.0)).rgb +
+                        texture2D(uOesTex, uv + vec2(0.0, step.y)).rgb +
+                        texture2D(uOesTex, uv - vec2(0.0, step.y)).rgb
+                    ) * 0.25;
+                    c = clamp(c + (c - blur) * (uSharpness * 1.4), 0.0, 1.0);
+                }
+
+                // Exposure & RGB channel balance
                 c *= pow(2.0, uExposure);
+                c *= uRgbGain;
 
                 // Temperature & Tint
                 c.r += uTemp * 0.12;
@@ -357,6 +401,10 @@ class GpuLutSurfaceProcessor(
                 float luma = dot(c, vec3(0.299, 0.587, 0.114));
                 c += uShadows * 0.25 * (1.0 - smoothstep(0.0, 0.5, luma));
                 c += uHighlights * 0.25 * smoothstep(0.5, 1.0, luma);
+
+                // Lift / Gamma / Gain
+                c = clamp(c * uGain + vec3(uLift), 0.0001, 1.0);
+                c = pow(c, vec3(1.0 / max(uGamma, 0.4)));
 
                 // Contrast
                 c = (c - 0.5) * uContrast + 0.5;

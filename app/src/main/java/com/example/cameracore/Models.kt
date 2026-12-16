@@ -173,6 +173,96 @@ enum class PortraitLighting(val label: String) {
     HIGH_CONTRAST_MONO("Cinema Mono")
 }
 
+enum class PerformanceProfile(val label: String, val maxAnalysisIntervalMs: Long, val maxBitrateCapMbps: Int) {
+    MAX_QUALITY("Maximum Quality", 33L, 200),
+    BALANCED("Balanced", 66L, 100),
+    BATTERY_SAVER("Battery Saver", 140L, 45),
+    THERMAL_SAFE("Thermal Safe", 220L, 28)
+}
+
+enum class AppLanguage(val tag: String, val label: String) {
+    ENGLISH("en", "English"),
+    BENGALI("bn", "বাংলা (Bengali)"),
+    HINDI("hi", "हिन्दी (Hindi)")
+}
+
+enum class FlickerControlMode(val label: String) {
+    AUTO("Auto"),
+    HZ_50("50 Hz"),
+    HZ_60("60 Hz"),
+    OFF("Off")
+}
+
+enum class AnamorphicDeSqueeze(val label: String, val factor: Float) {
+    NONE("1.0x", 1.0f),
+    X1_33("1.33x", 1.33f),
+    X1_5("1.5x", 1.5f),
+    X1_8("1.8x", 1.8f),
+    X2_0("2.0x", 2.0f)
+}
+
+enum class ColorSpaceTarget(val label: String) {
+    REC_709("Rec.709 (SDR)"),
+    DISPLAY_P3("Display P3"),
+    REC_2020_HLG("Rec.2020 HLG (10-bit)"),
+    HDR10("HDR10 (PQ)")
+}
+
+enum class ScopeDockPosition(val label: String) {
+    TOP_LEFT("Top-Left"),
+    BOTTOM_LEFT("Bottom-Left"),
+    TOP_RIGHT("Top-Right")
+}
+
+enum class ScopeSizePreset(val label: String, val scale: Float) {
+    COMPACT("Compact", 0.85f),
+    STANDARD("Standard", 1.0f),
+    EXPANDED("Large", 1.25f)
+}
+
+enum class FunctionKeyAction(val label: String) {
+    TOGGLE_PEAKING("Focus Peaking"),
+    TOGGLE_ZEBRA("Zebra"),
+    TOGGLE_FALSE_COLOR("False Color"),
+    TOGGLE_LUT("3D LUT"),
+    TOGGLE_MAGNIFICATION("2x Mag"),
+    RACK_FOCUS("Rack Focus A↔B"),
+    TOGGLE_AE_LOCK("AE Lock"),
+    TOGGLE_AF_LOCK("AF Lock"),
+    MARK_TIMECODE("Mark Clip")
+}
+
+enum class VolumeKeyShortcut(val label: String) {
+    SHUTTER_OR_RECORD("Capture / Record"),
+    ZOOM_STEP("Step Zoom"),
+    SYSTEM_VOLUME("System Volume")
+}
+
+enum class VerificationStatus(val label: String) {
+    SUPPORTED("SUPPORTED"),
+    LIMITED("LIMITED"),
+    UNSUPPORTED("UNSUPPORTED"),
+    NOT_TESTED("NOT TESTED")
+}
+
+data class FeatureVerificationEntry(
+    val category: String,
+    val feature: String,
+    val status: VerificationStatus,
+    val detail: String
+)
+
+data class AiSceneInsight(
+    val sceneLabel: String = "Balanced Scene",
+    val suggestedEvDelta: Float = 0f,
+    val suggestedKelvin: Int = 5600,
+    val compositionNote: String = "Subject centered",
+    val horizonTilted: Boolean = false,
+    val trackingSubjectLocked: Boolean = false,
+    val lowLightDetected: Boolean = false,
+    val backlitDetected: Boolean = false
+)
+
 data class CameraHardwareProfile(
     val lens: CameraLensInfo,
     val hardwareLevelName: String,
@@ -210,7 +300,14 @@ data class CameraHardwareProfile(
     val supportsBokehExtension: Boolean,
     val sensorWidthMm: Float,
     val sensorHeightMm: Float,
+    val sensorOrientationDeg: Int = 90,
     val maxFaces: Int,
+    val supportsConcurrentCameras: Boolean = false,
+    val isLogicalMultiCamera: Boolean = false,
+    val physicalCameraIds: List<String> = emptyList(),
+    val supportsDistortionCorrection: Boolean = false,
+    val supportsColorCorrection: Boolean = false,
+    val supportedAntibandingModes: List<FlickerControlMode> = listOf(FlickerControlMode.AUTO, FlickerControlMode.HZ_50, FlickerControlMode.HZ_60),
     val unsupportedReasons: Map<String, String>
 ) {
     val minIso: Int get() = isoRange?.first ?: 100
@@ -221,17 +318,24 @@ data class CameraHardwareProfile(
 
 data class ManualCameraSettings(
     val shutterSpeedNs: Long? = null,
+    val shutterAngleDeg: Float? = null,
     val iso: Int? = null,
     val aperture: Float? = null,
     val focusMode: FocusMode = FocusMode.CONTINUOUS_AF,
     val focusDistanceDiopters: Float = 0f,
+    val rackFocusPointA: Float = 0.0f,
+    val rackFocusPointB: Float = 2.5f,
+    val rackFocusDurationMs: Long = 1200L,
     val focusLocked: Boolean = false,
     val aeLocked: Boolean = false,
+    val lensLocked: Boolean = false,
     val exposureCompensationSteps: Int = 0,
     val meteringMode: MeteringMode = MeteringMode.MATRIX,
     val whiteBalanceMode: WhiteBalanceMode = WhiteBalanceMode.AUTO,
     val kelvinTemp: Int = 5600,
     val tintShift: Int = 0,
+    val flickerMode: FlickerControlMode = FlickerControlMode.AUTO,
+    val distortionCorrectionEnabled: Boolean = true,
     val stabilizationMode: StabilizationMode = StabilizationMode.EIS,
     val flashMode: FlashControlMode = FlashControlMode.OFF,
     val zoomRatio: Float = 1.0f
@@ -246,6 +350,8 @@ data class VideoConfig(
     val logProfileEnabled: Boolean = false,
     val bitrateMbps: Int = 50,
     val bitrateMode: BitrateMode = BitrateMode.VBR,
+    val proxyRecordingEnabled: Boolean = false,
+    val verticalRecording: Boolean = false,
     val orientationLocked: Boolean = false,
     val autoSplitMb: Int = 0, // 0 = disabled, otherwise e.g. 2048 MB
     val backgroundRecording: Boolean = false,
@@ -260,6 +366,7 @@ data class PhotoConfig(
     val burstCount: Int = 1,
     val selfTimerSeconds: Int = 0,
     val hdrEnabled: Boolean = false,
+    val exposureBracketingEnabled: Boolean = false,
     val maxResolution: Boolean = true
 )
 
@@ -279,10 +386,14 @@ data class MonitoringConfig(
     val showAudioMeter: Boolean = true,
     val gridOverlay: GridOverlayType = GridOverlayType.RULE_OF_THIRDS,
     val frameGuide: FrameGuideType = FrameGuideType.NONE,
+    val anamorphicDeSqueeze: AnamorphicDeSqueeze = AnamorphicDeSqueeze.NONE,
     val centerCrosshair: Boolean = false,
     val levelIndicator: Boolean = true,
     val safeAreaGuide: Boolean = false,
-    val focusMagnification: Boolean = false
+    val focusMagnification: Boolean = false,
+    val scopeOpacity: Float = 0.86f,
+    val scopeSize: ScopeSizePreset = ScopeSizePreset.STANDARD,
+    val scopeDock: ScopeDockPosition = ScopeDockPosition.TOP_LEFT
 )
 
 data class ColorGradingConfig(
@@ -290,6 +401,7 @@ data class ColorGradingConfig(
     val activeLutId: String = "none",
     val lutIntensity: Float = 1.0f,
     val bakeLutIntoVideo: Boolean = false,
+    val colorSpace: ColorSpaceTarget = ColorSpaceTarget.REC_709,
     val exposureEv: Float = 0f,
     val contrast: Float = 1.0f,
     val saturation: Float = 1.0f,
@@ -298,7 +410,15 @@ data class ColorGradingConfig(
     val temperature: Float = 0f,
     val tint: Float = 0f,
     val sharpness: Float = 0f,
-    val noiseReduction: Boolean = true
+    val noiseReduction: Boolean = true,
+    val lift: Float = 0f,
+    val gamma: Float = 1.0f,
+    val gain: Float = 1.0f,
+    val redGain: Float = 1.0f,
+    val greenGain: Float = 1.0f,
+    val blueGain: Float = 1.0f,
+    val flipHorizontal: Boolean = false,
+    val flipVertical: Boolean = false
 )
 
 data class AudioDeviceInfoUi(
@@ -306,6 +426,7 @@ data class AudioDeviceInfoUi(
     val name: String,
     val typeLabel: String,
     val isExternal: Boolean,
+    val isBluetooth: Boolean = false,
     val supportsStereo: Boolean
 )
 
@@ -339,7 +460,9 @@ data class DetectedFaceBox(
 
 data class LiveTelemetry(
     val currentIso: Int? = null,
+    val requestedIso: Int? = null,
     val currentShutterNs: Long? = null,
+    val requestedShutterNs: Long? = null,
     val currentAperture: Float? = null,
     val currentFocalLengthMm: Float? = null,
     val currentKelvin: Int? = null,
@@ -354,16 +477,23 @@ data class LiveTelemetry(
     val availableStorageBytes: Long = 0L,
     val isRecording: Boolean = false,
     val recordingDurationMs: Long = 0L,
+    val embeddedTimecode: String = "00:00:00:00",
     val audioLeftDb: Float = -60f,
     val audioRightDb: Float = -60f,
+    val audioVuDb: Float = -60f,
+    val audioPpmDb: Float = -60f,
     val audioPeakDb: Float = -60f,
     val activeAudioSourceLabel: String = "Internal Mic",
+    val isBluetoothAudioActive: Boolean = false,
     val detectedFaces: List<DetectedFaceBox> = emptyList(),
+    val aiInsight: AiSceneInsight = AiSceneInsight(),
     val rollDegrees: Float = 0f,
     val pitchDegrees: Float = 0f
 )
 
 object ShutterPresets {
+    val standardShutterAngles: List<Float> = listOf(11.2f, 22.5f, 45f, 90f, 144f, 172.8f, 180f, 270f, 360f)
+
     val standardShutterNs: List<Pair<String, Long>> = listOf(
         "1/24" to 41_666_667L,
         "1/25" to 40_000_000L,
@@ -380,6 +510,12 @@ object ShutterPresets {
         "1/4000" to 250_000L
     )
 
+    fun shutterNsFromAngle(angleDeg: Float, fps: Int): Long {
+        val safeFps = fps.coerceAtLeast(1).toDouble()
+        val safeAngle = angleDeg.coerceIn(1f, 360f).toDouble()
+        return ((safeAngle / 360.0) / safeFps * 1_000_000_000.0).toLong().coerceAtLeast(100_000L)
+    }
+
     fun formatShutter(ns: Long?): String {
         if (ns == null || ns <= 0L) return "AUTO"
         if (ns >= 1_000_000_000L) {
@@ -388,5 +524,15 @@ object ShutterPresets {
         }
         val denom = (1_000_000_000.0 / ns).toInt().coerceAtLeast(1)
         return "1/$denom"
+    }
+
+    fun formatTimecode(durationMs: Long, fps: Int): String {
+        val safeFps = fps.coerceAtLeast(1)
+        val totalSeconds = durationMs / 1000L
+        val hours = (totalSeconds / 3600L) % 24L
+        val minutes = (totalSeconds / 60L) % 60L
+        val seconds = totalSeconds % 60L
+        val frame = ((durationMs % 1000L) * safeFps / 1000L).coerceIn(0, safeFps - 1L)
+        return String.format("%02d:%02d:%02d:%02d", hours, minutes, seconds, frame)
     }
 }

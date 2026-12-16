@@ -207,13 +207,20 @@ fun ScopesDockPanel(
 
     Column(
         modifier = modifier
-            .width(178.dp)
+            .width((178f * config.scopeSize.scale).dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xBF090B10))
+            .background(Color(0xFF090B10).copy(alpha = config.scopeOpacity.coerceIn(0.35f, 1f)))
             .border(1.dp, CinemaBorder, RoundedCornerShape(12.dp))
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        if (config.anamorphicDeSqueeze != AnamorphicDeSqueeze.NONE) {
+            Text(
+                text = "DE-SQUEEZE ${config.anamorphicDeSqueeze.label}",
+                style = MaterialTheme.typography.labelSmall,
+                color = OpticalCyan
+            )
+        }
         if (config.clippingIndicators) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -287,8 +294,11 @@ fun ScopesDockPanel(
             AudioLevelMeterBar(
                 leftDb = telemetry.audioLeftDb,
                 rightDb = telemetry.audioRightDb,
+                vuDb = telemetry.audioVuDb,
+                ppmDb = telemetry.audioPpmDb,
                 peakDb = telemetry.audioPeakDb,
-                sourceLabel = telemetry.activeAudioSourceLabel
+                sourceLabel = telemetry.activeAudioSourceLabel,
+                isBluetooth = telemetry.isBluetoothAudioActive
             )
         }
     }
@@ -476,16 +486,19 @@ private fun ExposureMeterBar(avgIre: Float, modifier: Modifier = Modifier) {
 fun AudioLevelMeterBar(
     leftDb: Float,
     rightDb: Float,
+    vuDb: Float = leftDb,
+    ppmDb: Float = -60f,
     peakDb: Float,
     sourceLabel: String,
+    isBluetooth: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(
-                text = sourceLabel.take(14),
+                text = if (isBluetooth) "${sourceLabel.take(10)} (BT)" else sourceLabel.take(14),
                 style = MaterialTheme.typography.labelSmall,
-                color = MistGrey
+                color = if (isBluetooth) CinemaAmber else MistGrey
             )
             Text(
                 text = "${peakDb.toInt()} dBFS",
@@ -495,6 +508,10 @@ fun AudioLevelMeterBar(
         }
         SingleDbBar(label = "L", db = leftDb)
         SingleDbBar(label = "R", db = rightDb)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("VU ${vuDb.toInt()}", style = MaterialTheme.typography.labelSmall, color = SteelMuted)
+            Text("PPM ${ppmDb.toInt()}", style = MaterialTheme.typography.labelSmall, color = OpticalCyan)
+        }
     }
 }
 

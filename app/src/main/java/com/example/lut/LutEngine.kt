@@ -199,4 +199,74 @@ object LutEngine {
             )
         }
     }
+
+    fun exportCubeString(lut: CubeLut3D): String {
+        val sb = StringBuilder(lut.size * lut.size * lut.size * 24)
+        sb.append("# Exported by CinePro Cinema Camera\n")
+        sb.append("TITLE \"${lut.name.replace("\"", "'")}\"\n")
+        sb.append("LUT_3D_SIZE ${lut.size}\n")
+        sb.append("DOMAIN_MIN 0.0 0.0 0.0\n")
+        sb.append("DOMAIN_MAX 1.0 1.0 1.0\n\n")
+        var idx = 0
+        while (idx + 2 < lut.data.size) {
+            sb.append(String.format(java.util.Locale.US, "%.6f %.6f %.6f\n", lut.data[idx], lut.data[idx + 1], lut.data[idx + 2]))
+            idx += 3
+        }
+        return sb.toString()
+    }
+
+    fun exportCubeFile(lut: CubeLut3D, outputStream: java.io.OutputStream): Result<Unit> = runCatching {
+        outputStream.bufferedWriter().use { writer ->
+            writer.write(exportCubeString(lut))
+        }
+    }
+
+    fun buildGradedCubeLut(
+        name: String,
+        size: Int = 17,
+        exposureEv: Float = 0f,
+        contrast: Float = 1f,
+        saturation: Float = 1f,
+        lift: Float = 0f,
+        gamma: Float = 1f,
+        gain: Float = 1f,
+        redGain: Float = 1f,
+        greenGain: Float = 1f,
+        blueGain: Float = 1f
+    ): CubeLut3D {
+        val s = size.coerceIn(8, 33)
+        val data = FloatArray(s * s * s * 3)
+        val maxIdx = (s - 1).toFloat()
+        val invGamma = (1f / gamma.coerceIn(0.4f, 2.2f))
+        val expMult = 2.0f.pow(exposureEv)
+        var ptr = 0
+        for (b in 0 until s) {
+            val fb = b / maxIdx
+            for (g in 0 until s) {
+                val fg = g / maxIdx
+                for (r in 0 until s) {
+                    var cr = (r / maxIdx) * expMult * redGain * gain + lift
+                    var cg = fg * expMult * greenGain * gain + lift
+                    var cb = fb * expMult * blueGain * gain + lift
+
+                    cr = ((cr.coerceIn(0f, 1f).pow(invGamma) - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
+                    cg = ((cg.coerceIn(0f, 1f).pow(invGamma) - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
+                    cb = ((cb.coerceIn(0f, 1f).pow(invGamma) - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
+
+                    val luma = 0.299f * cr + 0.587f * cg + 0.114f * cb
+                    data[ptr++] = (luma + (cr - luma) * saturation).coerceIn(0f, 1f)
+                    data[ptr++] = (luma + (cg - luma) * saturation).coerceIn(0f, 1f)
+                    data[ptr++] = (luma + (cb - luma) * saturation).coerceIn(0f, 1f)
+                }
+            }
+        }
+        return CubeLut3D(
+            id = "grade_${System.currentTimeMillis()}",
+            name = name,
+            category = "Custom Grade",
+            size = s,
+            data = data,
+            isBuiltIn = false
+        )
+    }
 }

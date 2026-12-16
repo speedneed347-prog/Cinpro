@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">CinePro</string>
-    <string name="app_subtitle">Professional Cinema &amp; DSLR Camera</string>
+    <string name="app_subtitle">Ultimate Professional Camera</string>
     <string name="mode_simple">Simple</string>
     <string name="mode_pro">Pro Cinema</string>
     <string name="perm_camera_title">Camera Access Required</string>
@@ -8,4 +8,11 @@
     <string name="perm_mic_rationale">Microphone access is requested only when recording video with audio, audio-only sessions, or monitoring live dBFS meters.</string>
     <string name="grant_permission">Grant Access</string>
     <string name="open_settings">Open App Settings</string>
+    <string name="settings_title">CinePro Settings</string>
+    <string name="compat_title">Hardware Compatibility Report</string>
+    <string name="hud_show">Show HUD</string>
+    <string name="hud_hide">Hide HUD</string>
+    <string name="status_offline_only">Offline-first camera active. No account or cloud upload required.</string>
+    <string name="live_stream_remote_title">Live Stream &amp; Multi-Cam LAN</string>
+    <string name="ai_assist_title">On-Device AI Scene Assist</string>
 </resources>

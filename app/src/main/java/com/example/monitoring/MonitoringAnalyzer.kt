@@ -39,6 +39,7 @@ class MonitoringAnalyzer(
     private val configProvider: () -> MonitoringConfig,
     private val portraitBlurProvider: () -> Float,
     private val facesProvider: () -> List<DetectedFaceBox>,
+    private val minAnalysisIntervalMsProvider: () -> Long = { 50L },
     private val onDroppedFrame: () -> Unit = {}
 ) : ImageAnalysis.Analyzer {
 
@@ -48,7 +49,11 @@ class MonitoringAnalyzer(
     @Volatile
     var onRawVideoFrame: ((ImageProxy) -> Unit)? = null
 
+    @Volatile
+    var onTelemetryFrameAnalyzed: ((MonitoringFrameData) -> Unit)? = null
+
     private var lastFrameTimestampNs: Long = 0L
+    private var lastAnalyzedWallMs: Long = 0L
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -61,6 +66,12 @@ class MonitoringAnalyzer(
                 }
             }
             lastFrameTimestampNs = timestamp
+
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (nowMs - lastAnalyzedWallMs < minAnalysisIntervalMsProvider()) {
+                return
+            }
+            lastAnalyzedWallMs = nowMs
 
             val cfg = configProvider()
             val blurAmount = portraitBlurProvider()
@@ -224,7 +235,7 @@ class MonitoringAnalyzer(
             } else null
 
             val total = totalSamples.coerceAtLeast(1).toFloat()
-            _frameData.value = MonitoringFrameData(
+            val published = MonitoringFrameData(
                 width = gridW,
                 height = gridH,
                 rotationDegrees = image.imageInfo.rotationDegrees,
@@ -243,6 +254,8 @@ class MonitoringAnalyzer(
                 overlayBitmap = overlayBitmap,
                 portraitBlurBitmap = portraitBitmap
             )
+            _frameData.value = published
+            onTelemetryFrameAnalyzed?.invoke(published)
         } finally {
             image.close()
         }

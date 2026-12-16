@@ -142,6 +142,144 @@ class PhotoCaptureEngine(private val context: Context) {
         )
     }
 
+    suspend fun captureHdrBracketed(
+        imageCapture: ImageCapture,
+        executor: Executor,
+        aeCompRange: IntRange,
+        setEvCompensation: suspend (Int) -> Unit,
+        restoreEv: Int
+    ): PhotoCaptureResult = withContext(Dispatchers.Default) {
+        val lowEv = aeCompRange.first.coerceAtLeast(-4)
+        val highEv = aeCompRange.last.coerceAtMost(4)
+        val frames = mutableListOf<Bitmap>()
+        try {
+            for (ev in listOf(lowEv, 0, highEv)) {
+                setEvCompensation(ev)
+                delay(180L)
+                val bmp = captureInMemoryBitmap(imageCapture, executor)
+                if (bmp != null) frames.add(bmp)
+            }
+        } finally {
+            setEvCompensation(restoreEv)
+        }
+        if (frames.isEmpty()) {
+            return@withContext PhotoCaptureResult(emptyList(), "HDR Fusion", "Unable to capture bracketed HDR frames")
+        }
+        val merged = if (frames.size >= 3) {
+            blendHdrBitmaps(frames[0], frames[1], frames[2])
+        } else {
+            frames.first()
+        }
+        val saved = saveBitmapToMediaStore(merged, "CinePro_HDR")
+        frames.forEach { if (it != merged) it.recycle() }
+        if (!merged.isRecycled) merged.recycle()
+        PhotoCaptureResult(
+            uris = listOfNotNull(saved),
+            formatLabel = "HDR Exposure Fusion",
+            errorMessage = if (saved == null) "Failed saving HDR merged image" else null
+        )
+    }
+
+    suspend fun captureNightStack(
+        imageCapture: ImageCapture,
+        executor: Executor,
+        frameCount: Int = 4
+    ): PhotoCaptureResult = withContext(Dispatchers.Default) {
+        val frames = mutableListOf<Bitmap>()
+        for (i in 0 until frameCount.coerceIn(2, 6)) {
+            val bmp = captureInMemoryBitmap(imageCapture, executor)
+            if (bmp != null) frames.add(bmp)
+            delay(80L)
+        }
+        if (frames.isEmpty()) {
+            return@withContext PhotoCaptureResult(emptyList(), "Night Stack", "Unable to capture night burst frames")
+        }
+        val stacked = stackNightBitmaps(frames)
+        val saved = saveBitmapToMediaStore(stacked, "CinePro_Night")
+        frames.forEach { if (it != stacked) it.recycle() }
+        if (!stacked.isRecycled) stacked.recycle()
+        PhotoCaptureResult(
+            uris = listOfNotNull(saved),
+            formatLabel = "Night Multi-Frame Stack",
+            errorMessage = if (saved == null) "Failed saving Night stack" else null
+        )
+    }
+
+    fun blendHdrBitmaps(under: Bitmap, mid: Bitmap, over: Bitmap): Bitmap {
+        val w = minOf(under.width, mid.width, over.width)
+        val h = minOf(under.height, mid.height, over.height)
+        val sUnder = if (under.width == w && under.height == h) under else Bitmap.createScaledBitmap(under, w, h, true)
+        val sMid = if (mid.width == w && mid.height == h) mid else Bitmap.createScaledBitmap(mid, w, h, true)
+        val sOver = if (over.width == w && over.height == h) over else Bitmap.createScaledBitmap(over, w, h, true)
+
+        val pU = IntArray(w * h)
+        val pM = IntArray(w * h)
+        val pO = IntArray(w * h)
+        sUnder.getPixels(pU, 0, w, 0, 0, w, h)
+        sMid.getPixels(pM, 0, w, 0, 0, w, h)
+        sOver.getPixels(pO, 0, w, 0, 0, w, h)
+
+        val out = IntArray(w * h)
+        for (i in out.indices) {
+            val uPx = pU[i]
+            val mPx = pM[i]
+            val oPx = pO[i]
+
+            val lM = (((mPx ushr 16) and 0xFF) * 0.299f + ((mPx ushr 8) and 0xFF) * 0.587f + (mPx and 0xFF) * 0.114f) / 255f
+            // Mertens-style Gaussian exposure weights: over brightens shadows, under rescues highlights, mid anchors midtones
+            val wShadow = (1f - lM).coerceIn(0f, 1f) * (1f - lM).coerceIn(0f, 1f)
+            val wHighlight = lM * lM
+            val wMid = 1.2f - kotlin.math.abs(lM - 0.5f)
+            val wSum = (wShadow + wHighlight + wMid).coerceAtLeast(0.001f)
+
+            val r = ((((oPx ushr 16) and 0xFF) * wShadow + ((mPx ushr 16) and 0xFF) * wMid + ((uPx ushr 16) and 0xFF) * wHighlight) / wSum)
+                .toInt().coerceIn(0, 255)
+            val g = ((((oPx ushr 8) and 0xFF) * wShadow + ((mPx ushr 8) and 0xFF) * wMid + ((uPx ushr 8) and 0xFF) * wHighlight) / wSum)
+                .toInt().coerceIn(0, 255)
+            val b = (((oPx and 0xFF) * wShadow + (mPx and 0xFF) * wMid + (uPx and 0xFF) * wHighlight) / wSum)
+                .toInt().coerceIn(0, 255)
+
+            out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        if (sUnder != under) sUnder.recycle()
+        if (sMid != mid) sMid.recycle()
+        if (sOver != over) sOver.recycle()
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    fun stackNightBitmaps(frames: List<Bitmap>): Bitmap {
+        if (frames.size == 1) return frames.first()
+        val w = frames.minOf { it.width }
+        val h = frames.minOf { it.height }
+        val n = frames.size
+        val accumR = IntArray(w * h)
+        val accumG = IntArray(w * h)
+        val accumB = IntArray(w * h)
+        val rowBuf = IntArray(w * h)
+
+        for (bmp in frames) {
+            val scaled = if (bmp.width == w && bmp.height == h) bmp else Bitmap.createScaledBitmap(bmp, w, h, true)
+            scaled.getPixels(rowBuf, 0, w, 0, 0, w, h)
+            for (i in rowBuf.indices) {
+                val px = rowBuf[i]
+                accumR[i] += (px ushr 16) and 0xFF
+                accumG[i] += (px ushr 8) and 0xFF
+                accumB[i] += px and 0xFF
+            }
+            if (scaled != bmp) scaled.recycle()
+        }
+
+        val out = IntArray(w * h)
+        for (i in out.indices) {
+            val r = (accumR[i] / n).coerceIn(0, 255)
+            val g = (accumG[i] / n).coerceIn(0, 255)
+            val b = (accumB[i] / n).coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
     suspend fun stitchAndSavePanorama(frames: List<Bitmap>): Uri? = withContext(Dispatchers.IO) {
         if (frames.isEmpty()) return@withContext null
         if (frames.size == 1) return@withContext saveBitmapToMediaStore(frames.first(), "CinePro_PANO")

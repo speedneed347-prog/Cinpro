@@ -131,8 +131,10 @@ object Camera2ControlApplier {
 
         val optionsBuilder = CaptureRequestOptions.Builder()
 
-        // 1. Exposure: Manual ISO / Shutter vs Auto AE
-        val wantsManualExposure = (settings.iso != null || settings.shutterSpeedNs != null) &&
+        // 1. Exposure: Manual ISO / Shutter (or Shutter Angle) vs Auto AE
+        val effectiveRequestedShutterNs = settings.shutterSpeedNs
+            ?: settings.shutterAngleDeg?.let { ShutterPresets.shutterNsFromAngle(it, targetFps) }
+        val wantsManualExposure = (settings.iso != null || effectiveRequestedShutterNs != null) &&
             profile.supportsManualSensor
         if (wantsManualExposure) {
             optionsBuilder.setCaptureRequestOption(
@@ -141,10 +143,14 @@ object Camera2ControlApplier {
             )
             val targetIso = (settings.iso ?: lastAutoIso ?: 400)
                 .coerceIn(profile.minIso, profile.maxIso)
-            val targetExp = (settings.shutterSpeedNs ?: lastAutoShutterNs ?: 16_666_667L)
+            val targetExp = (effectiveRequestedShutterNs ?: lastAutoShutterNs ?: 16_666_667L)
                 .coerceIn(profile.minExposureNs, profile.maxExposureNs)
             optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
             optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+            if (isVideoMode && targetFps in 12..60) {
+                val minFrameDur = maxOf(targetExp, 1_000_000_000L / targetFps)
+                optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, minFrameDur)
+            }
         } else {
             optionsBuilder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_MODE,
@@ -178,6 +184,17 @@ object Camera2ControlApplier {
                     arrayOf(MeteringRectangle(region, MeteringRectangle.METERING_WEIGHT_MAX))
                 )
             }
+        }
+
+        // Antibanding / Flicker Control (50Hz / 60Hz / Auto)
+        if (profile.supportedAntibandingModes.contains(settings.flickerMode)) {
+            val abMode = when (settings.flickerMode) {
+                FlickerControlMode.AUTO -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                FlickerControlMode.HZ_50 -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                FlickerControlMode.HZ_60 -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                FlickerControlMode.OFF -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF
+            }
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, abMode)
         }
 
         // 2. Focus Mode & Manual Focus Distance
@@ -248,7 +265,7 @@ object Camera2ControlApplier {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_APERTURE, settings.aperture)
         }
 
-        // 5. Stabilization (OIS / EIS)
+        // 5. Stabilization (OIS / EIS) + Optical Distortion / Aberration Correction
         when (settings.stabilizationMode) {
             StabilizationMode.OFF -> {
                 if (profile.supportsEis) {
@@ -298,6 +315,27 @@ object Camera2ControlApplier {
             }
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && profile.supportsDistortionCorrection) {
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.DISTORTION_CORRECTION_MODE,
+                if (settings.distortionCorrectionEnabled) {
+                    CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                } else {
+                    CameraMetadata.DISTORTION_CORRECTION_MODE_OFF
+                }
+            )
+        }
+        if (profile.supportsColorCorrection) {
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                if (settings.distortionCorrectionEnabled) {
+                    CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST
+                } else {
+                    CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF
+                }
+            )
+        }
+
         // 6. Flat / Log-style Tone Curve only when hardware supports Log profile
         if (logProfileEnabled && profile.supportsLogProfile) {
             optionsBuilder.setCaptureRequestOption(
@@ -307,7 +345,7 @@ object Camera2ControlApplier {
         }
 
         // 7. FPS range
-        if (isVideoMode && targetFps in 12..60) {
+        if (isVideoMode && targetFps in 12..60 && effectiveRequestedShutterNs == null) {
             optionsBuilder.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                 Range(targetFps, targetFps)

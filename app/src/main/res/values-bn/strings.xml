@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">CinePro</string>
+    <string name="app_subtitle">চূড়ান্ত পেশাদার সিনেমা ক্যামেরা</string>
+    <string name="mode_simple">সহজ</string>
+    <string name="mode_pro">প্রো সিনেমা</string>
+    <string name="perm_camera_title">ক্যামেরার অনুমতি প্রয়োজন</string>
+    <string name="perm_camera_rationale">লাইভ সেন্সর ফ্রেম, হার্ডওয়্যার যাচাই এবং RAW/JPEG ছবি ও সিনেমা ভিডিও ধারণের জন্য CinePro-তে ক্যামেরা অ্যাক্সেস প্রয়োজন।</string>
+    <string name="perm_mic_rationale">শুধুমাত্র অডিও সহ ভিডিও রেকর্ডিং বা লাইভ dBFS মিটারের জন্য মাইক্রোফোন অনুমতি চাওয়া হয়।</string>
+    <string name="grant_permission">অনুমতি দিন</string>
+    <string name="open_settings">অ্যাপ সেটিংস খুলুন</string>
+    <string name="settings_title">CinePro সেটিংস</string>
+    <string name="compat_title">হার্ডওয়্যার সামঞ্জস্যতা রিপোর্ট</string>
+    <string name="hud_show">HUD দেখান</string>
+    <string name="hud_hide">HUD লুকান</string>
+    <string name="status_offline_only">অফলাইন-ফার্স্ট ক্যামেরা সক্রিয়। কোনো অ্যাকাউন্ট বা ক্লাউড বাধ্যতামূলক নয়।</string>
+    <string name="live_stream_remote_title">লাইভ স্ট্রিম ও মাল্টি-ক্যাম LAN</string>
+    <string name="ai_assist_title">অন-ডিভাইস AI দৃশ্য সহায়তা</string>
+</resources>

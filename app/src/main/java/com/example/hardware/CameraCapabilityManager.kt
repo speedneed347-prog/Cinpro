@@ -45,6 +45,14 @@ class CameraCapabilityManager(private val context: Context) {
         }
 
         val encoderSupport = inspectDeviceVideoEncoders()
+        val concurrentIds: Set<String> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                manager.concurrentCameraIds.flatten().toSet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+        } else emptySet()
+
         val cameraXInfosById: Map<String, CameraInfo> = cameraProvider?.availableCameraInfos
             ?.associateByNotNull { info ->
                 try {
@@ -73,7 +81,8 @@ class CameraCapabilityManager(private val context: Context) {
                 isFront = isFront,
                 cameraInfo = cxInfo,
                 extensionsManager = extensionsManager,
-                encoderSupport = encoderSupport
+                encoderSupport = encoderSupport,
+                isConcurrentCapable = concurrentIds.contains(id)
             )
             val sig = "${profile.lens.isFront}_${profile.lens.focalLengthMm}_${profile.lens.lensType}"
             if (seenSignatures.add(sig)) {
@@ -97,7 +106,8 @@ class CameraCapabilityManager(private val context: Context) {
                         isFront = isFront,
                         cameraInfo = cxInfo,
                         extensionsManager = extensionsManager,
-                        encoderSupport = encoderSupport
+                        encoderSupport = encoderSupport,
+                        isConcurrentCapable = concurrentIds.contains(id)
                     )
                     val physSig = "${physProfile.lens.isFront}_${physProfile.lens.focalLengthMm}_${physProfile.lens.lensType}"
                     if (seenSignatures.add(physSig)) {
@@ -130,7 +140,8 @@ class CameraCapabilityManager(private val context: Context) {
         isFront: Boolean,
         cameraInfo: CameraInfo?,
         extensionsManager: ExtensionsManager?,
-        encoderSupport: EncoderSupport
+        encoderSupport: EncoderSupport,
+        isConcurrentCapable: Boolean
     ): CameraHardwareProfile {
         val unsupportedReasons = linkedMapOf<String, String>()
 
@@ -152,6 +163,12 @@ class CameraCapabilityManager(private val context: Context) {
             capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
         val supportsRaw =
             capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        val isLogicalMultiCam = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+        } else false
+        val physicalIdsList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            chars.physicalCameraIds.toList()
+        } else emptyList()
 
         val tier = when {
             (hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 ||
@@ -169,6 +186,7 @@ class CameraCapabilityManager(private val context: Context) {
         val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
         val sensorW = sensorSize?.width ?: 5.6f
         val sensorH = sensorSize?.height ?: 4.2f
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val diagSensor = sqrt((sensorW * sensorW + sensorH * sensorH).toDouble()).toFloat().coerceAtLeast(1f)
         val diag35mm = 43.2666f
         val eq35mm = ((primaryFocal / diagSensor) * diag35mm).roundToInt().coerceIn(10, 400)
@@ -211,6 +229,24 @@ class CameraCapabilityManager(private val context: Context) {
         if (!supportsOis) {
             unsupportedReasons["Optical Stabilization (OIS)"] = "Lens hardware does not report optical OIS stabilization."
         }
+
+        val distortionModes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.toSet() ?: emptySet()
+        } else emptySet()
+        val supportsDistortionCorrection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            distortionModes.any { it != CameraMetadata.DISTORTION_CORRECTION_MODE_OFF }
+        } else false
+
+        val aberrationModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES)?.toSet() ?: emptySet()
+        val supportsColorCorrection = aberrationModes.any { it != CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF }
+
+        val antibandingRaw = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)?.toSet() ?: emptySet()
+        val supportedAntibanding = buildList {
+            if (antibandingRaw.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)) add(FlickerControlMode.AUTO)
+            if (antibandingRaw.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ)) add(FlickerControlMode.HZ_50)
+            if (antibandingRaw.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ)) add(FlickerControlMode.HZ_60)
+            if (antibandingRaw.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF)) add(FlickerControlMode.OFF)
+        }.ifEmpty { listOf(FlickerControlMode.AUTO) }
 
         val isoRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val isoRange = if (supportsManualSensor && isoRangeObj != null) {
@@ -443,7 +479,14 @@ class CameraCapabilityManager(private val context: Context) {
             supportsBokehExtension = supportsBokehExt,
             sensorWidthMm = sensorW,
             sensorHeightMm = sensorH,
+            sensorOrientationDeg = sensorOrientation,
             maxFaces = maxFaces,
+            supportsConcurrentCameras = isConcurrentCapable,
+            isLogicalMultiCamera = isLogicalMultiCam,
+            physicalCameraIds = physicalIdsList,
+            supportsDistortionCorrection = supportsDistortionCorrection,
+            supportsColorCorrection = supportsColorCorrection,
+            supportedAntibandingModes = supportedAntibanding,
             unsupportedReasons = unsupportedReasons
         )
     }

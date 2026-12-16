@@ -1,9 +1,16 @@
 package com.example
 
+import com.example.ai.OnDeviceAiAnalyzer
 import com.example.camera2.Camera2ControlApplier
-import com.example.cameracore.ShutterPresets
+import com.example.cameracore.*
 import com.example.data.DefaultPresetsSeed
+import com.example.hardware.HardwareCapabilityRegistry
 import com.example.lut.LutEngine
+import com.example.monitoring.MonitoringFrameData
+import com.example.remote.RemoteCameraEngine
+import com.example.security.KeystoreSecretManager
+import com.example.streaming.RtmpStreamingEngine
+import com.example.video.ProxyVideoEngine
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -21,7 +28,7 @@ class CineProUnitTests {
     }
 
     @Test
-    fun `parseCubeFile parses valid 2x2x2 cube LUT and rejects malformed files`() {
+    fun `parseCubeFile and exportCubeString round-trip accurately`() {
         val validCube = """
             TITLE "Test Cinema LUT"
             LUT_3D_SIZE 2
@@ -44,6 +51,18 @@ class CineProUnitTests {
         assertEquals(24, parsed.data.size)
         assertFalse(parsed.isBuiltIn)
 
+        val exported = LutEngine.exportCubeString(parsed)
+        assertTrue(exported.contains("LUT_3D_SIZE 2"))
+        val reParsed = LutEngine.parseCubeFile(
+            ByteArrayInputStream(exported.toByteArray()),
+            "ReParsed"
+        ).getOrThrow()
+        assertEquals(2, reParsed.size)
+        assertEquals(24, reParsed.data.size)
+
+        val gradedLut = LutEngine.buildGradedCubeLut(name = "Custom Grade", size = 8, contrast = 1.2f)
+        assertEquals(8 * 8 * 8 * 3, gradedLut.data.size)
+
         val brokenCube = "LUT_3D_SIZE 4\n0.0 0.0 0.0\n"
         val failed = LutEngine.parseCubeFile(
             ByteArrayInputStream(brokenCube.toByteArray()),
@@ -62,18 +81,161 @@ class CineProUnitTests {
     }
 
     @Test
-    fun `shutter presets format accurately`() {
+    fun `shutter presets, angles, and timecode format accurately`() {
         assertEquals("AUTO", ShutterPresets.formatShutter(null))
         assertEquals("1/48", ShutterPresets.formatShutter(20_833_333L))
         assertEquals("1/1000", ShutterPresets.formatShutter(1_000_000L))
         assertEquals("2.0s", ShutterPresets.formatShutter(2_000_000_000L))
+
+        val cinema180 = ShutterPresets.shutterNsFromAngle(180f, 24)
+        assertTrue(cinema180 in 20_800_000L..20_900_000L)
+        assertEquals("00:01:05:12", ShutterPresets.formatTimecode(65_500L, 24))
     }
 
     @Test
-    fun `default cinema presets contain 9 built-in configurations`() {
+    fun `default cinema presets contain 12 built-in configurations`() {
         val presets = DefaultPresetsSeed.builtInPresets
-        assertEquals(9, presets.size)
+        assertEquals(12, presets.size)
         assertTrue(presets.any { it.name == "Cinematic 24 FPS" && it.targetFps == 24 })
         assertTrue(presets.any { it.name == "Slow Motion" && it.targetFps == 120 })
+        assertTrue(presets.any { it.name == "Vertical Social Video" })
+    }
+
+    @Test
+    fun `secret masking redacts stream keys and tokens safely`() {
+        assertEquals("Not configured", KeystoreSecretManager.maskSecretForDisplay(null))
+        assertEquals("Not configured", KeystoreSecretManager.maskSecretForDisplay("   "))
+        assertEquals("••••", KeystoreSecretManager.maskSecretForDisplay("1234"))
+        assertEquals("•••••••••••abcd", KeystoreSecretManager.maskSecretForDisplay("secret-key-abcd"))
+    }
+
+    @Test
+    fun `RTMP endpoint parser and AMF0 FLV packetizer validate correctly`() {
+        val ep = RtmpStreamingEngine.parseRtmpEndpoint(
+            url = "rtmp://a.rtmp.youtube.com/live2",
+            fallbackKey = "abcd-1234-efgh"
+        )
+        assertNotNull(ep)
+        assertEquals("a.rtmp.youtube.com", ep!!.host)
+        assertEquals(1935, ep.port)
+        assertEquals("live2", ep.app)
+        assertEquals("abcd-1234-efgh", ep.streamKey)
+
+        assertNull(RtmpStreamingEngine.parseRtmpEndpoint("https://example.com/live", "key"))
+        assertNull(RtmpStreamingEngine.parseRtmpEndpoint("rtmp://live.twitch.tv/app", ""))
+
+        val amf = RtmpStreamingEngine.amf0String("live")
+        assertEquals(0x02.toByte(), amf[0])
+        assertEquals(7, amf.size)
+
+        val flvTag = RtmpStreamingEngine.buildFlvVideoTag(byteArrayOf(0x00, 0x01), isKeyFrame = true, isSequenceHeader = true)
+        assertEquals(0x17.toByte(), flvTag[0])
+        assertEquals(0x00.toByte(), flvTag[1])
+        assertEquals(7, flvTag.size)
+    }
+
+    @Test
+    fun `RemoteCameraEngine computes NTP offset and pairing QR matrix deterministically`() {
+        // Peer clock is +200ms ahead of controller with 20ms symmetric RTT
+        val (offset, accuracy) = RemoteCameraEngine.computeClockOffset(
+            t1 = 1000L,
+            t2 = 1210L,
+            t3 = 1212L,
+            t4 = 1022L
+        )
+        assertEquals(200L, offset)
+        assertEquals(10L, accuracy)
+
+        val qr1 = RemoteCameraEngine.generatePairingQrMatrix("cinepro://pair?ip=192.168.1.50&port=8765&pin=123456", 25)
+        val qr2 = RemoteCameraEngine.generatePairingQrMatrix("cinepro://pair?ip=192.168.1.50&port=8765&pin=123456", 25)
+        assertEquals(25 * 25, qr1.size)
+        assertArrayEquals(qr1, qr2)
+        // Top-left finder corner must be filled
+        assertTrue(qr1[0])
+    }
+
+    @Test
+    fun `OnDeviceAiAnalyzer detects low-light and horizon tilt deterministically`() {
+        val analyzer = OnDeviceAiAnalyzer()
+        val lowLightInsight = analyzer.analyze(
+            frameData = MonitoringFrameData(averageLumaIre = 18f, shadowClippedPct = 15f),
+            faces = emptyList(),
+            rollDegrees = 4.5f
+        )
+        assertTrue(lowLightInsight.lowLightDetected)
+        assertTrue(lowLightInsight.horizonTilted)
+        assertEquals(1.0f, lowLightInsight.suggestedEvDelta, 0.01f)
+
+        val balanced = analyzer.analyze(
+            frameData = MonitoringFrameData(averageLumaIre = 48f),
+            faces = emptyList(),
+            rollDegrees = 0.4f
+        )
+        assertFalse(balanced.lowLightDetected)
+        assertFalse(balanced.horizonTilted)
+        assertEquals(0f, balanced.suggestedEvDelta, 0.01f)
+    }
+
+    @Test
+    fun `storage floor guard and hardware verification report behave honestly`() {
+        assertFalse(ProxyVideoEngine.hasSufficientStorage(50L * 1024L * 1024L))
+        assertTrue(ProxyVideoEngine.hasSufficientStorage(300L * 1024L * 1024L))
+
+        val pendingReport = HardwareCapabilityRegistry.generateVerificationReport(
+            profile = null,
+            audioInputs = emptyList(),
+            cloudConfigured = false
+        )
+        assertEquals(1, pendingReport.size)
+        assertEquals(VerificationStatus.NOT_TESTED, pendingReport.first().status)
+
+        val sampleProfile = CameraHardwareProfile(
+            lens = CameraLensInfo("0", null, LensType.MAIN, false, 4.7f, 24, 1.8f, "1x", 5.0f),
+            hardwareLevelName = "LIMITED",
+            compatibilityTier = CompatibilityTier.LEVEL_2_ADVANCED,
+            supportsManualSensor = true,
+            supportsManualPostProcessing = true,
+            supportsRawDng = false,
+            supportsOis = true,
+            supportsEis = true,
+            supportsAutofocus = true,
+            supportsManualFocus = true,
+            minimumFocusDistanceDiopters = 5.0f,
+            hyperfocalDistanceDiopters = 0.5f,
+            availableApertures = listOf(1.8f),
+            isFixedAperture = true,
+            availableFocalLengths = listOf(4.7f),
+            isoRange = 100..3200,
+            exposureTimeRangeNs = 100_000L..1_000_000_000L,
+            aeCompensationRange = -6..6,
+            aeCompensationStepEv = 0.33f,
+            zoomRange = 1.0f..8.0f,
+            hasFlash = true,
+            supportedPhotoResolutions = listOf(ResolutionOption(4000, 3000, "4000x3000")),
+            supportsHeic = false,
+            supportedVideoResolutions = listOf(VideoResolution.FHD_1080P),
+            supportedFpsByResolution = mapOf(VideoResolution.FHD_1080P to listOf(24, 30)),
+            highSpeedFpsRanges = emptyList(),
+            supportedVideoCodecs = listOf(VideoCodec.H264, VideoCodec.H265),
+            supports10Bit = false,
+            supportsHdr = false,
+            supportsLogProfile = false,
+            supportsFaceDetection = true,
+            supportsNightExtension = false,
+            supportsHdrExtension = false,
+            supportsBokehExtension = false,
+            sensorWidthMm = 6.4f,
+            sensorHeightMm = 4.8f,
+            maxFaces = 10,
+            unsupportedReasons = mapOf("RAW DNG" to "No RAW capability on sensor")
+        )
+        val report = HardwareCapabilityRegistry.generateVerificationReport(
+            profile = sampleProfile,
+            audioInputs = listOf(AudioDeviceInfoUi(1, "Internal Mic", "Built-in", isExternal = false, supportsStereo = true)),
+            cloudConfigured = false
+        )
+        assertTrue(report.any { it.feature.contains("Variable Physical Aperture") && it.status == VerificationStatus.UNSUPPORTED })
+        assertTrue(report.any { it.feature.contains("Manual ISO") && it.status == VerificationStatus.SUPPORTED })
+        assertTrue(report.any { it.feature.contains("Optional Team Cloud Sync") && it.status == VerificationStatus.NOT_TESTED })
     }
 }

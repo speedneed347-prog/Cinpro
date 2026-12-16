@@ -9,7 +9,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,12 +42,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.CameraUiState
+import com.example.CineProApplication
 import com.example.CineProViewModel
 import com.example.R
 import com.example.cameracore.*
+import com.example.streaming.RtmpStreamStatus
 import com.example.ui.scopes.ScopesDockPanel
 import com.example.ui.scopes.ViewfinderMonitoringOverlay
 import com.example.ui.theme.*
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -59,15 +61,21 @@ fun CameraScreen(
     onNavigateCompatibility: () -> Unit
 ) {
     val context = LocalContext.current
+    val container = remember(context) { (context.applicationContext as CineProApplication).container }
     val lifecycleOwner = LocalLifecycleOwner.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val prefs by viewModel.appPreferences.collectAsStateWithLifecycle()
     val frameData by viewModel.monitoringFrameData.collectAsStateWithLifecycle()
     val audioInputs by viewModel.availableAudioInputs.collectAsStateWithLifecycle()
     val headphoneConnected by viewModel.headphoneConnected.collectAsStateWithLifecycle()
+    val rtmpState by viewModel.rtmpState.collectAsStateWithLifecycle()
+    val remoteState by viewModel.remoteState.collectAsStateWithLifecycle()
+    val streamProfiles by viewModel.streamProfiles.collectAsStateWithLifecycle()
 
     var activeSheet by remember { mutableStateOf(ActiveControlSheet.NONE) }
     var tapFocusPoint by remember { mutableStateOf<Offset?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var dimOverrideWake by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -87,6 +95,14 @@ fun CameraScreen(
         }
     }
 
+    val cubeLutExporter = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportCurrentGradeToCubeUri(uri)
+        }
+    }
+
     val presetImportPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -103,6 +119,10 @@ fun CameraScreen(
         if (!camGranted) {
             permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
         }
+    }
+
+    LaunchedEffect(state.telemetry.isRecording) {
+        if (!state.telemetry.isRecording) dimOverrideWake = false
     }
 
     DisposableEffect(Unit) {
@@ -155,10 +175,14 @@ fun CameraScreen(
                     }
                 }
                 .pointerInput(previewViewRef) {
-                    detectTapGestures { offset ->
-                        tapFocusPoint = offset
-                        previewViewRef?.let { viewModel.tapToFocus(it, offset.x, offset.y) }
-                    }
+                    detectTapGestures(
+                        onDoubleTap = { viewModel.setHudHidden(!state.hudHidden) },
+                        onTap = { offset ->
+                            if (dimOverrideWake) dimOverrideWake = false
+                            tapFocusPoint = offset
+                            previewViewRef?.let { viewModel.tapToFocus(it, offset.x, offset.y) }
+                        }
+                    )
                 }
         ) {
             AndroidView(
@@ -173,7 +197,8 @@ fun CameraScreen(
                     .fillMaxSize()
                     .graphicsLayer {
                         val mag = if (state.monitoringConfig.focusMagnification) 2.0f else 1.0f
-                        scaleX = mag
+                        val desqueeze = state.monitoringConfig.anamorphicDeSqueeze.factor
+                        scaleX = mag * desqueeze
                         scaleY = mag
                     }
             )
@@ -226,211 +251,301 @@ fun CameraScreen(
             }
         }
 
-        // 2. Top Status HUD
-        TopStatusHudBar(
-            state = state,
-            onToggleUiMode = {
-                val next = if (state.uiMode == UiMode.PRO_CINEMA) UiMode.SIMPLE else UiMode.PRO_CINEMA
-                viewModel.setUiMode(next)
-            },
-            onOpenCompatibility = onNavigateCompatibility,
-            onOpenSettings = onNavigateSettings,
-            onOpenCaptureConfig = {
-                activeSheet = if (state.shootingMode.isVideoBased) ActiveControlSheet.VIDEO_PRO else ActiveControlSheet.PHOTO_PRO
-            },
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp)
-        )
-
-        // 3. Pro Mode Left Scopes Dock + Right Tool Rail
-        if (state.uiMode == UiMode.PRO_CINEMA) {
-            ScopesDockPanel(
-                frameData = frameData,
-                config = state.monitoringConfig,
-                telemetry = state.telemetry,
+        // Screen Dimming during active recording (power saving)
+        if (prefs.screenDimmingEnabled && state.telemetry.isRecording && !dimOverrideWake) {
+            Box(
                 modifier = Modifier
-                    .align(if (isLandscape) Alignment.CenterStart else Alignment.TopStart)
-                    .padding(start = 8.dp, top = if (isLandscape) 0.dp else 56.dp)
-            )
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .clickable { dimOverrideWake = true }
+            ) {
+                Text(
+                    text = "REC DIMMED • ${state.telemetry.embeddedTimecode} (Tap to wake)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TallyCrimson,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .background(Color(0xCC090B10), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
 
-            ProRightToolRail(
-                activeSheet = activeSheet,
-                lutEnabled = state.colorGrading.lutEnabled,
-                onSelectSheet = { sheet ->
-                    activeSheet = if (activeSheet == sheet) ActiveControlSheet.NONE else sheet
+        // HUD Hidden Minimal Floating Controls
+        if (state.hudHidden) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (state.telemetry.isRecording) {
+                    Surface(color = TallyCrimsonContainer, shape = RoundedCornerShape(8.dp)) {
+                        Text(
+                            text = "REC ${state.telemetry.embeddedTimecode}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TallyCrimson,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = { viewModel.setHudHidden(false) },
+                    modifier = Modifier.testTag("show_hud_button")
+                ) {
+                    Icon(Icons.Default.Visibility, contentDescription = stringResource(R.string.hud_show), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.hud_show))
+                }
+            }
+        } else {
+            // 2. Top Status HUD
+            TopStatusHudBar(
+                state = state,
+                rtmpLive = rtmpState.status == RtmpStreamStatus.LIVE,
+                onToggleUiMode = {
+                    val next = if (state.uiMode == UiMode.PRO_CINEMA) UiMode.SIMPLE else UiMode.PRO_CINEMA
+                    viewModel.setUiMode(next)
+                },
+                onHideHud = { viewModel.setHudHidden(true) },
+                onOpenCompatibility = onNavigateCompatibility,
+                onOpenSettings = onNavigateSettings,
+                onOpenCaptureConfig = {
+                    activeSheet = if (state.shootingMode.isVideoBased) ActiveControlSheet.VIDEO_PRO else ActiveControlSheet.PHOTO_PRO
                 },
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 8.dp)
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
-        }
 
-        // 4. Status / Recovery / Panorama Banner
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 54.dp, start = 16.dp, end = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            state.pendingRecovery?.let { rec ->
-                Surface(
-                    color = TallyCrimsonContainer,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.border(1.dp, TallyCrimson, RoundedCornerShape(10.dp))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // 3. Pro Mode Scopes Dock + Right Tool Rail
+            if (state.uiMode == UiMode.PRO_CINEMA) {
+                val dockAlign = when (state.monitoringConfig.scopeDock) {
+                    ScopeDockPosition.TOP_LEFT -> if (isLandscape) Alignment.CenterStart else Alignment.TopStart
+                    ScopeDockPosition.BOTTOM_LEFT -> Alignment.BottomStart
+                    ScopeDockPosition.TOP_RIGHT -> Alignment.TopEnd
+                }
+                ScopesDockPanel(
+                    frameData = frameData,
+                    config = state.monitoringConfig,
+                    telemetry = state.telemetry,
+                    modifier = Modifier
+                        .align(dockAlign)
+                        .padding(
+                            start = if (state.monitoringConfig.scopeDock != ScopeDockPosition.TOP_RIGHT) 8.dp else 0.dp,
+                            end = if (state.monitoringConfig.scopeDock == ScopeDockPosition.TOP_RIGHT) 68.dp else 0.dp,
+                            top = if (state.monitoringConfig.scopeDock != ScopeDockPosition.BOTTOM_LEFT && !isLandscape) 56.dp else 0.dp,
+                            bottom = if (state.monitoringConfig.scopeDock == ScopeDockPosition.BOTTOM_LEFT) 186.dp else 0.dp
+                        )
+                )
+
+                ProRightToolRail(
+                    activeSheet = activeSheet,
+                    lutEnabled = state.colorGrading.lutEnabled,
+                    isStreaming = rtmpState.status == RtmpStreamStatus.LIVE || remoteState.isHostRunning || remoteState.peerConnected,
+                    onSelectSheet = { sheet ->
+                        activeSheet = if (activeSheet == sheet) ActiveControlSheet.NONE else sheet
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 8.dp)
+                )
+            }
+
+            // 4. Status / Recovery / Panorama Banner
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 54.dp, start = 16.dp, end = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                state.pendingRecovery?.let { rec ->
+                    Surface(
+                        color = TallyCrimsonContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.border(1.dp, TallyCrimson, RoundedCornerShape(10.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Interrupted recording (${rec.displayName}) detected",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TungstenWhite
+                            )
+                            TextButton(onClick = { viewModel.dismissRecovery(rec) }) {
+                                Text("Dismiss", color = CinemaAmber)
+                            }
+                        }
+                    }
+                }
+
+                state.statusBanner?.let { msg ->
+                    LaunchedEffect(msg) {
+                        kotlinx.coroutines.delay(3500L)
+                        viewModel.clearBanner()
+                    }
+                    Surface(
+                        color = Color(0xDD121620),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.border(1.dp, CinemaAmber, RoundedCornerShape(8.dp))
                     ) {
                         Text(
-                            text = "Interrupted recording (${rec.displayName}) detected",
+                            text = msg,
                             style = MaterialTheme.typography.bodySmall,
-                            color = TungstenWhite
+                            color = TungstenWhite,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
-                        TextButton(onClick = { viewModel.dismissRecovery(rec) }) {
-                            Text("Dismiss", color = CinemaAmber)
+                    }
+                }
+
+                if (state.panoramaFrameCount > 0) {
+                    Surface(color = CinemaCarbon, shape = RoundedCornerShape(10.dp)) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Panorama: ${state.panoramaFrameCount} frames", style = MaterialTheme.typography.labelMedium)
+                            Button(onClick = { viewModel.finishPanorama() }) {
+                                Text("Stitch & Save")
+                            }
                         }
                     }
                 }
             }
 
-            state.statusBanner?.let { msg ->
-                LaunchedEffect(msg) {
-                    kotlinx.coroutines.delay(3500L)
-                    viewModel.clearBanner()
-                }
-                Surface(
-                    color = Color(0xDD121620),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.border(1.dp, CinemaAmber, RoundedCornerShape(8.dp))
-                ) {
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TungstenWhite,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
-                }
-            }
-
-            if (state.panoramaFrameCount > 0) {
-                Surface(color = CinemaCarbon, shape = RoundedCornerShape(10.dp)) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("Panorama: ${state.panoramaFrameCount} frames", style = MaterialTheme.typography.labelMedium)
-                        Button(onClick = { viewModel.finishPanorama() }) {
-                            Text("Stitch & Save")
-                        }
+            // 5. Bottom Cinema Deck (F-Keys + AI Chip, Telemetry Strip, Lenses + Zoom, Modes, Shutter/Record)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+            ) {
+                AnimatedVisibility(visible = activeSheet != ActiveControlSheet.NONE) {
+                    when (activeSheet) {
+                        ActiveControlSheet.MANUAL_DSLR -> ManualDslrSheet(
+                            state = state,
+                            onUpdateManual = viewModel::updateManualSettings,
+                            onUpdateMonitoring = viewModel::updateMonitoringConfig,
+                            onRunRackFocus = viewModel::runRackFocus,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.VIDEO_PRO -> VideoProSheet(
+                            state = state,
+                            onUpdateVideo = viewModel::updateVideoConfig,
+                            onUpdatePortrait = viewModel::updatePortraitConfig,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.PHOTO_PRO -> PhotoProSheet(
+                            state = state,
+                            onUpdatePhoto = viewModel::updatePhotoConfig,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.SCOPES -> ScopesConfigSheet(
+                            config = state.monitoringConfig,
+                            onUpdate = viewModel::updateMonitoringConfig,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.LUTS_COLOR -> LutAndColorSheet(
+                            state = state,
+                            onUpdateGrading = viewModel::updateColorGrading,
+                            onImportCubeLut = { cubeLutPicker.launch(arrayOf("*/*")) },
+                            onExportCubeLut = { cubeLutExporter.launch("CinePro_LUT.cube") },
+                            onDeleteCustomLut = viewModel::deleteCustomLut,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.AUDIO_PRO -> AudioProSheet(
+                            state = state,
+                            audioInputs = audioInputs,
+                            headphoneConnected = headphoneConnected,
+                            onUpdateAudio = viewModel::updateAudioConfig,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.PRESETS -> PresetsManagerSheet(
+                            presets = state.presets,
+                            onApply = {
+                                viewModel.applyPreset(it)
+                                activeSheet = ActiveControlSheet.NONE
+                            },
+                            onSaveNew = viewModel::saveCurrentAsPreset,
+                            onRename = viewModel::renamePreset,
+                            onDuplicate = viewModel::duplicatePreset,
+                            onDelete = viewModel::deletePreset,
+                            onExportJson = {
+                                val jsonStr = viewModel.exportPresetsJson()
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/json"
+                                    putExtra(Intent.EXTRA_TEXT, jsonStr)
+                                    putExtra(Intent.EXTRA_SUBJECT, "CinePro Presets Export")
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Export CinePro Presets"))
+                            },
+                            onImportJson = { presetImportPicker.launch(arrayOf("application/json", "text/*")) },
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.STREAM_REMOTE -> LiveStreamAndRemoteSheet(
+                            rtmpState = rtmpState,
+                            maskedSavedKey = container.rtmpEngine.getMaskedSavedKey(),
+                            streamProfiles = streamProfiles,
+                            remoteState = remoteState,
+                            onStartRtmp = viewModel::startRtmpStream,
+                            onStopRtmp = viewModel::stopRtmpStream,
+                            onSaveStreamProfile = viewModel::saveStreamProfile,
+                            onStartRemoteHost = viewModel::startRemoteHost,
+                            onStopRemoteHost = viewModel::stopRemoteHost,
+                            onConnectRemotePeer = viewModel::connectRemotePeer,
+                            onSendRemoteCommand = viewModel::sendRemotePeerCommand,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.AI_ASSIST -> AiAssistSheet(
+                            insight = state.telemetry.aiInsight,
+                            onApplyEv = viewModel::applyAiExposureSuggestion,
+                            onApplyKelvin = viewModel::applyAiWhiteBalanceSuggestion,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
+                        ActiveControlSheet.NONE -> Unit
                     }
                 }
-            }
-        }
 
-        // 5. Bottom Cinema Deck (Telemetry Strip, Lenses + Zoom, Modes, Shutter/Record)
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-        ) {
-            AnimatedVisibility(visible = activeSheet != ActiveControlSheet.NONE) {
-                when (activeSheet) {
-                    ActiveControlSheet.MANUAL_DSLR -> ManualDslrSheet(
+                if (activeSheet == ActiveControlSheet.NONE) {
+                    BottomControlDeck(
                         state = state,
-                        onUpdateManual = viewModel::updateManualSettings,
-                        onUpdateMonitoring = viewModel::updateMonitoringConfig,
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
-                    )
-                    ActiveControlSheet.VIDEO_PRO -> VideoProSheet(
-                        state = state,
-                        onUpdateVideo = viewModel::updateVideoConfig,
-                        onUpdatePortrait = viewModel::updatePortraitConfig,
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
-                    )
-                    ActiveControlSheet.PHOTO_PRO -> PhotoProSheet(
-                        state = state,
-                        onUpdatePhoto = viewModel::updatePhotoConfig,
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
-                    )
-                    ActiveControlSheet.SCOPES -> ScopesConfigSheet(
-                        config = state.monitoringConfig,
-                        onUpdate = viewModel::updateMonitoringConfig,
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
-                    )
-                    ActiveControlSheet.LUTS_COLOR -> LutAndColorSheet(
-                        state = state,
-                        onUpdateGrading = viewModel::updateColorGrading,
-                        onImportCubeLut = { cubeLutPicker.launch(arrayOf("*/*")) },
-                        onDeleteCustomLut = viewModel::deleteCustomLut,
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
-                    )
-                    ActiveControlSheet.AUDIO_PRO -> AudioProSheet(
-                        state = state,
-                        audioInputs = audioInputs,
-                        headphoneConnected = headphoneConnected,
-                        onUpdateAudio = viewModel::updateAudioConfig,
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
-                    )
-                    ActiveControlSheet.PRESETS -> PresetsManagerSheet(
-                        presets = state.presets,
-                        onApply = {
-                            viewModel.applyPreset(it)
-                            activeSheet = ActiveControlSheet.NONE
-                        },
-                        onSaveNew = viewModel::saveCurrentAsPreset,
-                        onRename = viewModel::renamePreset,
-                        onDuplicate = viewModel::duplicatePreset,
-                        onDelete = viewModel::deletePreset,
-                        onExportJson = {
-                            val jsonStr = viewModel.exportPresetsJson()
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/json"
-                                putExtra(Intent.EXTRA_TEXT, jsonStr)
-                                putExtra(Intent.EXTRA_SUBJECT, "CinePro Presets Export")
+                        f1Action = prefs.f1Action,
+                        f2Action = prefs.f2Action,
+                        f3Action = prefs.f3Action,
+                        onRunFunctionKey = viewModel::executeFunctionKey,
+                        onApplyAiEv = viewModel::applyAiExposureSuggestion,
+                        onSelectLens = viewModel::selectLens,
+                        onFlipCamera = viewModel::flipFrontRear,
+                        onZoomChange = { z -> viewModel.updateManualSettings { it.copy(zoomRatio = z) } },
+                        onToggleFlash = {
+                            viewModel.updateManualSettings { m ->
+                                val next = when (m.flashMode) {
+                                    FlashControlMode.OFF -> FlashControlMode.AUTO
+                                    FlashControlMode.AUTO -> FlashControlMode.ON
+                                    FlashControlMode.ON -> FlashControlMode.TORCH
+                                    FlashControlMode.TORCH -> FlashControlMode.OFF
+                                }
+                                m.copy(flashMode = next)
                             }
-                            context.startActivity(Intent.createChooser(sendIntent, "Export CinePro Presets"))
                         },
-                        onImportJson = { presetImportPicker.launch(arrayOf("application/json", "text/*")) },
-                        onClose = { activeSheet = ActiveControlSheet.NONE }
+                        onSelectMode = viewModel::setShootingMode,
+                        onOpenManual = { activeSheet = ActiveControlSheet.MANUAL_DSLR },
+                        onTriggerPrimary = {
+                            if (state.shootingMode.isVideoBased || state.audioConfig.audioOnlyMode) {
+                                viewModel.toggleRecording()
+                            } else {
+                                viewModel.capturePhotoOrPanorama()
+                            }
+                        },
+                        onOpenGallery = onNavigateGallery
                     )
-                    ActiveControlSheet.NONE -> Unit
                 }
-            }
-
-            if (activeSheet == ActiveControlSheet.NONE) {
-                BottomControlDeck(
-                    state = state,
-                    onSelectLens = viewModel::selectLens,
-                    onFlipCamera = viewModel::flipFrontRear,
-                    onZoomChange = { z -> viewModel.updateManualSettings { it.copy(zoomRatio = z) } },
-                    onToggleFlash = {
-                        viewModel.updateManualSettings { m ->
-                            val next = when (m.flashMode) {
-                                FlashControlMode.OFF -> FlashControlMode.AUTO
-                                FlashControlMode.AUTO -> FlashControlMode.ON
-                                FlashControlMode.ON -> FlashControlMode.TORCH
-                                FlashControlMode.TORCH -> FlashControlMode.OFF
-                            }
-                            m.copy(flashMode = next)
-                        }
-                    },
-                    onSelectMode = viewModel::setShootingMode,
-                    onOpenManual = { activeSheet = ActiveControlSheet.MANUAL_DSLR },
-                    onTriggerPrimary = {
-                        if (state.shootingMode.isVideoBased || state.audioConfig.audioOnlyMode) {
-                            viewModel.toggleRecording()
-                        } else {
-                            viewModel.capturePhotoOrPanorama()
-                        }
-                    },
-                    onOpenGallery = onNavigateGallery
-                )
             }
         }
     }
@@ -439,7 +554,9 @@ fun CameraScreen(
 @Composable
 private fun TopStatusHudBar(
     state: CameraUiState,
+    rtmpLive: Boolean,
     onToggleUiMode: () -> Unit,
+    onHideHud: () -> Unit,
     onOpenCompatibility: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCaptureConfig: () -> Unit,
@@ -457,8 +574,8 @@ private fun TopStatusHudBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Left: Tally + Timecode + Format badge
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Left: Tally + Timecode + Format badge + Proxy/Live indicators
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(
                     modifier = Modifier
@@ -467,7 +584,7 @@ private fun TopStatusHudBar(
                         .background(if (t.isRecording) TallyCrimson else SteelMuted)
                 )
                 Text(
-                    text = formatDuration(t.recordingDurationMs),
+                    text = if (t.isRecording) t.embeddedTimecode else formatDuration(t.recordingDurationMs),
                     style = MaterialTheme.typography.labelLarge,
                     color = if (t.isRecording) TallyCrimson else TungstenWhite
                 )
@@ -491,10 +608,31 @@ private fun TopStatusHudBar(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
+
+            if (state.videoConfig.proxyRecordingEnabled) {
+                Text(
+                    text = "PXY",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = OpticalCyan,
+                    modifier = Modifier
+                        .background(CinemaSlate, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+            if (rtmpLive) {
+                Text(
+                    text = "LIVE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier
+                        .background(TallyCrimson, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
         }
 
         // Center: Battery, Storage, Thermal Warning
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = "${t.batteryPercent}%",
                 style = MaterialTheme.typography.labelMedium,
@@ -503,7 +641,7 @@ private fun TopStatusHudBar(
             Text(
                 text = String.format("%.1fGB", storageGb),
                 style = MaterialTheme.typography.labelMedium,
-                color = if (storageGb < 1.0) TallyCrimson else MistGrey
+                color = if (storageGb < 0.25) TallyCrimson else MistGrey
             )
             if (t.isThermalWarning) {
                 Text(
@@ -517,7 +655,7 @@ private fun TopStatusHudBar(
             }
         }
 
-        // Right: Simple/Pro toggle + Hardware Report + Settings
+        // Right: Simple/Pro toggle + Hide HUD + Hardware Report + Settings
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
                 color = if (state.uiMode == UiMode.PRO_CINEMA) CinemaAmberContainer else CinemaSlate,
@@ -528,11 +666,14 @@ private fun TopStatusHudBar(
                     .testTag("ui_mode_toggle")
             ) {
                 Text(
-                    text = if (state.uiMode == UiMode.PRO_CINEMA) "PRO" else "SIMPLE",
+                    text = if (state.uiMode == UiMode.PRO_CINEMA) stringResource(R.string.mode_pro) else stringResource(R.string.mode_simple),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (state.uiMode == UiMode.PRO_CINEMA) CinemaAmber else TungstenWhite,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                 )
+            }
+            IconButton(onClick = onHideHud, modifier = Modifier.testTag("hide_hud_button")) {
+                Icon(Icons.Default.VisibilityOff, contentDescription = stringResource(R.string.hud_hide), tint = MistGrey)
             }
             IconButton(onClick = onOpenCompatibility, modifier = Modifier.testTag("compatibility_button")) {
                 Icon(Icons.Default.Memory, contentDescription = "Hardware Compatibility", tint = OpticalCyan)
@@ -548,6 +689,7 @@ private fun TopStatusHudBar(
 private fun ProRightToolRail(
     activeSheet: ActiveControlSheet,
     lutEnabled: Boolean,
+    isStreaming: Boolean,
     onSelectSheet: (ActiveControlSheet) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -584,6 +726,18 @@ private fun ProRightToolRail(
             onClick = { onSelectSheet(ActiveControlSheet.AUDIO_PRO) }
         )
         RailIcon(
+            icon = Icons.Default.Sensors,
+            label = "Live",
+            selected = activeSheet == ActiveControlSheet.STREAM_REMOTE || isStreaming,
+            onClick = { onSelectSheet(ActiveControlSheet.STREAM_REMOTE) }
+        )
+        RailIcon(
+            icon = Icons.Default.AutoAwesome,
+            label = "AI",
+            selected = activeSheet == ActiveControlSheet.AI_ASSIST,
+            onClick = { onSelectSheet(ActiveControlSheet.AI_ASSIST) }
+        )
+        RailIcon(
             icon = Icons.Default.Bookmarks,
             label = "Preset",
             selected = activeSheet == ActiveControlSheet.PRESETS,
@@ -605,7 +759,7 @@ private fun RailIcon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (selected) CinemaAmber else MistGrey,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(19.dp)
             )
             Text(
                 text = label,
@@ -619,6 +773,11 @@ private fun RailIcon(
 @Composable
 private fun BottomControlDeck(
     state: CameraUiState,
+    f1Action: FunctionKeyAction,
+    f2Action: FunctionKeyAction,
+    f3Action: FunctionKeyAction,
+    onRunFunctionKey: (FunctionKeyAction) -> Unit,
+    onApplyAiEv: () -> Unit,
     onSelectLens: (CameraHardwareProfile) -> Unit,
     onFlipCamera: () -> Unit,
     onZoomChange: (Float) -> Unit,
@@ -639,8 +798,49 @@ private fun BottomControlDeck(
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Pro Telemetry Readout Strip (ISO / Shutter / Aperture / WB / Focus)
+        // Pro Function Keys (F1 / F2 / F3) + AI Quick Suggestion
         if (state.uiMode == UiMode.PRO_CINEMA) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FunctionQuickPill("F1: ${f1Action.label}", onClick = { onRunFunctionKey(f1Action) })
+                FunctionQuickPill("F2: ${f2Action.label}", onClick = { onRunFunctionKey(f2Action) })
+                FunctionQuickPill("F3: ${f3Action.label}", onClick = { onRunFunctionKey(f3Action) })
+                if (abs(t.aiInsight.suggestedEvDelta) >= 0.3f) {
+                    Surface(
+                        color = OpticalCyan.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(10.dp),
+                        onClick = onApplyAiEv,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text(
+                            text = "AI ${String.format("%+.1f EV", t.aiInsight.suggestedEvDelta)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = OpticalCyan,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Pro Telemetry Readout Strip (ISO / Shutter / Aperture / WB / Focus) with requested vs actual delta awareness
+            val isoDisplay = when {
+                t.requestedIso != null && t.currentIso != null && abs(t.requestedIso - t.currentIso) > 25 ->
+                    "${t.requestedIso}→${t.currentIso}"
+                manual.iso != null -> manual.iso.toString()
+                else -> "A:${t.currentIso ?: "--"}"
+            }
+            val shutterDisplay = when {
+                t.requestedShutterNs != null && t.currentShutterNs != null &&
+                    abs(t.requestedShutterNs - t.currentShutterNs) > (t.requestedShutterNs * 0.15) ->
+                    "${ShutterPresets.formatShutter(t.requestedShutterNs)}→${ShutterPresets.formatShutter(t.currentShutterNs)}"
+                else -> ShutterPresets.formatShutter(manual.shutterSpeedNs ?: t.currentShutterNs)
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -651,8 +851,8 @@ private fun BottomControlDeck(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TelemetryChip("ISO", manual.iso?.toString() ?: "A:${t.currentIso ?: "--"}", manual.iso != null)
-                TelemetryChip("SHUTTER", ShutterPresets.formatShutter(manual.shutterSpeedNs ?: t.currentShutterNs), manual.shutterSpeedNs != null)
+                TelemetryChip("ISO", isoDisplay, manual.iso != null)
+                TelemetryChip("SHUTTER", shutterDisplay, manual.shutterSpeedNs != null)
                 TelemetryChip("F-STOP", "f/${manual.aperture ?: profile?.lens?.maxAperture ?: 1.8f}", false)
                 TelemetryChip(
                     "WB",
@@ -735,7 +935,7 @@ private fun BottomControlDeck(
             }
         }
 
-        // Primary Action Row: Gallery Thumbnail | Flash | Record/Shutter Trigger | Flip Camera
+        // Primary Action Row: Gallery Thumbnail | Flash | Record/Shutter Trigger | Tier | Flip Camera
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -743,7 +943,6 @@ private fun BottomControlDeck(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Gallery Thumbnail
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = CinemaSlate,
@@ -767,7 +966,6 @@ private fun BottomControlDeck(
                 }
             }
 
-            // Flash / Torch
             IconButton(
                 onClick = onToggleFlash,
                 enabled = profile?.hasFlash == true
@@ -785,7 +983,6 @@ private fun BottomControlDeck(
                 )
             }
 
-            // Cinema Record / Shutter Button
             val isVideoTrigger = state.shootingMode.isVideoBased || state.audioConfig.audioOnlyMode
             Box(
                 contentAlignment = Alignment.Center,
@@ -813,7 +1010,6 @@ private fun BottomControlDeck(
                 }
             }
 
-            // Compatibility Tier Badge
             Surface(
                 color = CinemaSlate,
                 shape = RoundedCornerShape(8.dp),
@@ -829,7 +1025,6 @@ private fun BottomControlDeck(
                 )
             }
 
-            // Flip Front / Rear Camera
             IconButton(
                 onClick = onFlipCamera,
                 modifier = Modifier.testTag("flip_camera_button")
@@ -837,6 +1032,23 @@ private fun BottomControlDeck(
                 Icon(Icons.Default.Cameraswitch, contentDescription = "Switch Front/Rear Camera", tint = TungstenWhite)
             }
         }
+    }
+}
+
+@Composable
+private fun FunctionQuickPill(label: String, onClick: () -> Unit) {
+    Surface(
+        color = CinemaSlate,
+        shape = RoundedCornerShape(10.dp),
+        onClick = onClick,
+        modifier = Modifier.minimumInteractiveComponentSize()
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = CinemaAmber,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 

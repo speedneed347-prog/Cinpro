@@ -41,10 +41,13 @@ import kotlin.math.sqrt
 data class AudioMeterState(
     val leftDb: Float = -60f,
     val rightDb: Float = -60f,
+    val vuDb: Float = -60f,
+    val ppmDb: Float = -60f,
     val peakDb: Float = -60f,
     val isMonitoring: Boolean = false,
     val isRecordingAudioOnly: Boolean = false,
-    val activeDeviceName: String = "Internal Mic"
+    val activeDeviceName: String = "Internal Mic",
+    val isBluetooth: Boolean = false
 )
 
 class AudioEngine(private val context: Context) {
@@ -75,9 +78,22 @@ class AudioEngine(private val context: Context) {
     private var aacTrackIndex = -1
     private var aacTempFile: File? = null
 
+    fun detectSupportedSampleRates(): List<Int> {
+        val candidates = listOf(44100, 48000, 96000)
+        return candidates.filter { rate ->
+            AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ) > 0
+        }.ifEmpty { listOf(48000) }
+    }
+
     fun refreshAudioDevices() {
         val devices = audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.toList().orEmpty()
         val mapped = devices.map { dev ->
+            val isBt = dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
             val typeLabel = when (dev.type) {
                 AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Internal Mic"
                 AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired Mic"
@@ -95,6 +111,7 @@ class AudioEngine(private val context: Context) {
                 name = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: typeLabel,
                 typeLabel = typeLabel,
                 isExternal = isExt,
+                isBluetooth = isBt,
                 supportsStereo = channels >= 2
             )
         }.distinctBy { "${it.typeLabel}_${it.name}" }
@@ -181,6 +198,9 @@ class AudioEngine(private val context: Context) {
         }
 
         audioRecord = record
+        val isBtSelected = selectedDev?.let {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        } ?: false
         val devLabel = selectedDev?.let {
             it.productName?.toString()?.takeIf { s -> s.isNotBlank() } ?: "External Audio"
         } ?: "Internal Mic"
@@ -195,6 +215,8 @@ class AudioEngine(private val context: Context) {
             var prevInR = 0f
             var prevOutR = 0f
             var peakHold = -60f
+            var vuDb = -60f
+            var ppmDb = -60f
 
             while (isActive && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = record.read(shorts, 0, shorts.size)
@@ -243,16 +265,25 @@ class AudioEngine(private val context: Context) {
                 val rmsR = if (countR > 0) sqrt(sumR / countR) else rmsL
                 val dbL = if (rmsL > 1e-6) (20.0 * log10(rmsL)).toFloat().coerceIn(-60f, 0f) else -60f
                 val dbR = if (rmsR > 1e-6) (20.0 * log10(rmsR)).toFloat().coerceIn(-60f, 0f) else -60f
+                val frameAvg = (dbL + dbR) * 0.5f
                 val framePeak = maxOf(dbL, dbR)
+
+                // VU meter ~300ms ballistic averaging
+                vuDb = (vuDb * 0.82f + frameAvg * 0.18f).coerceIn(-60f, 0f)
+                // PPM meter fast attack (5-10ms), slow 1.5s falloff (~0.6dB per buffer)
+                ppmDb = if (framePeak >= ppmDb) framePeak else (ppmDb - 0.65f).coerceAtLeast(-60f)
                 peakHold = if (framePeak > peakHold) framePeak else (peakHold - 0.35f).coerceAtLeast(-60f)
 
                 _meterState.value = AudioMeterState(
                     leftDb = dbL,
                     rightDb = dbR,
+                    vuDb = vuDb,
+                    ppmDb = ppmDb,
                     peakDb = peakHold,
                     isMonitoring = true,
                     isRecordingAudioOnly = isRecordingOnly,
-                    activeDeviceName = devLabel
+                    activeDeviceName = devLabel,
+                    isBluetooth = isBtSelected
                 )
 
                 audioTrack?.write(shorts, 0, read)

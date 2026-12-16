@@ -1,9 +1,10 @@
 package com.example
 
 import android.app.Application
-import android.content.Context
 import android.graphics.Bitmap
 import android.hardware.camera2.CaptureResult
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.Uri
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.AndroidViewModel
@@ -14,10 +15,14 @@ import com.example.camera2.LiveCaptureResultSnapshot
 import com.example.cameracore.*
 import com.example.data.*
 import com.example.di.CineProContainer
+import com.example.hardware.HardwareCapabilityRegistry
 import com.example.lut.CubeLut3D
 import com.example.lut.LutEngine
 import com.example.monitoring.MonitoringAnalyzer
 import com.example.monitoring.MonitoringFrameData
+import com.example.remote.RemoteSessionUiState
+import com.example.streaming.RtmpStreamState
+import com.example.video.ProxyVideoEngine
 import com.example.video.VideoRecordingCallbacks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +40,8 @@ data class CameraUiState(
     val micPermissionGranted: Boolean = false,
     val profiles: List<CameraHardwareProfile> = emptyList(),
     val activeProfile: CameraHardwareProfile? = null,
+    val verificationReport: List<FeatureVerificationEntry> = emptyList(),
+    val supportedSampleRates: List<Int> = listOf(44100, 48000),
     val uiMode: UiMode = UiMode.PRO_CINEMA,
     val shootingMode: ShootingMode = ShootingMode.CINEMA_VIDEO,
     val manualSettings: ManualCameraSettings = ManualCameraSettings(),
@@ -53,7 +60,10 @@ data class CameraUiState(
     val panoramaFrameCount: Int = 0,
     val isTimeLapseRunning: Boolean = false,
     val timeLapseFramesCaptured: Int = 0,
+    val isRackFocusing: Boolean = false,
+    val hudHidden: Boolean = false,
     val lastCapturedUri: Uri? = null,
+    val lastProxyUri: Uri? = null,
     val statusBanner: String? = null,
     val rebindVersion: Int = 0
 )
@@ -69,6 +79,23 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     val monitoringFrameData: StateFlow<MonitoringFrameData>
     val availableAudioInputs = container.audioEngine.availableInputs
     val headphoneConnected = container.audioEngine.headphoneConnected
+    val rtmpState: StateFlow<RtmpStreamState> = container.rtmpEngine.state
+    val remoteState: StateFlow<RemoteSessionUiState> = container.remoteEngine.state
+    val uploadTasks = container.cloudSyncManager.uploadTasks.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+    val remoteDevices = container.database.productionDao().observeRemoteDevices().stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+    val streamProfiles = container.database.productionDao().observeStreamProfiles().stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
     val appPreferences = container.settingsRepository.preferencesFlow.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
@@ -81,9 +108,13 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     private val panoramaFrames = mutableListOf<Bitmap>()
     private var timeLapseJob: Job? = null
     private var fallbackVideoJob: Job? = null
+    private var rackFocusJob: Job? = null
     private var isFallbackVideoRecording = false
+    private var isProxyActiveForSession = false
     private var currentRecoveryId: Long? = null
     private var currentSegmentIndex = 1
+    private var recordingStartTimecode = "00:00:00:00"
+    private var lastAiEvalMs = 0L
 
     val monitoringAnalyzer = MonitoringAnalyzer(
         configProvider = { _uiState.value.monitoringConfig },
@@ -94,13 +125,38 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             } else 0f
         },
         facesProvider = { _uiState.value.telemetry.detectedFaces },
+        minAnalysisIntervalMsProvider = { appPreferences.value.performanceProfile.maxAnalysisIntervalMs },
         onDroppedFrame = {
             _uiState.update { it.copy(telemetry = it.telemetry.copy(droppedFrames = it.telemetry.droppedFrames + 1)) }
         }
-    )
+    ).apply {
+        onRawVideoFrame = { image ->
+            if (isFallbackVideoRecording) {
+                container.timeLapseEngine.appendYuv420ImageProxy(image, System.nanoTime() / 1000L)
+            }
+            if (isProxyActiveForSession) {
+                container.proxyEngine.onPreviewFrame(image)
+            }
+            container.rtmpEngine.onPreviewFrame(image)
+        }
+        onTelemetryFrameAnalyzed = { frameData ->
+            val now = System.currentTimeMillis()
+            if (now - lastAiEvalMs >= 450L) {
+                lastAiEvalMs = now
+                val t = _uiState.value.telemetry
+                val insight = container.aiAnalyzer.analyze(
+                    frameData = frameData,
+                    faces = t.detectedFaces,
+                    rollDegrees = t.rollDegrees
+                )
+                _uiState.update { it.copy(telemetry = it.telemetry.copy(aiInsight = insight)) }
+            }
+        }
+    }
 
     init {
         monitoringFrameData = monitoringAnalyzer.frameData
+        _uiState.update { it.copy(supportedSampleRates = container.audioEngine.detectSupportedSampleRates()) }
         observeLocalStores()
         observeSystemAndAudio()
     }
@@ -141,8 +197,10 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update {
                     it.copy(
                         uiMode = prefs.uiMode,
+                        monitoringConfig = it.monitoringConfig.copy(scopeOpacity = prefs.scopeOpacity),
                         videoConfig = it.videoConfig.copy(
                             autoSplitMb = prefs.autoSplitMb,
+                            proxyRecordingEnabled = prefs.proxyRecordingEnabled,
                             backgroundRecording = prefs.backgroundRecording,
                             orientationLocked = prefs.orientationLocked
                         )
@@ -183,8 +241,11 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                         telemetry = it.telemetry.copy(
                             audioLeftDb = audio.leftDb,
                             audioRightDb = audio.rightDb,
+                            audioVuDb = audio.vuDb,
+                            audioPpmDb = audio.ppmDb,
                             audioPeakDb = audio.peakDb,
-                            activeAudioSourceLabel = audio.activeDeviceName
+                            activeAudioSourceLabel = audio.activeDeviceName,
+                            isBluetoothAudioActive = audio.isBluetooth
                         )
                     )
                 }
@@ -215,21 +276,39 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                 null to null
             }
             val profiles = container.capabilityManager.discoverAllCameras(provider, extManager)
+            runCatching { container.capabilityRegistry.cacheProfileSnapshots(profiles) }
             val defaultProfile = profiles.firstOrNull { !it.lens.isFront && it.lens.lensType == LensType.MAIN }
                 ?: profiles.firstOrNull { !it.lens.isFront }
                 ?: profiles.firstOrNull()
 
             val adjustedVideo = clampVideoConfigForProfile(_uiState.value.videoConfig, defaultProfile)
+            val report = HardwareCapabilityRegistry.generateVerificationReport(
+                profile = defaultProfile,
+                audioInputs = availableAudioInputs.value,
+                cloudConfigured = appPreferences.value.cloudEndpointUrl.startsWith("https://")
+            )
             _uiState.update {
                 it.copy(
                     isInitializing = false,
                     profiles = profiles,
                     activeProfile = defaultProfile,
+                    verificationReport = report,
                     videoConfig = adjustedVideo,
                     rebindVersion = it.rebindVersion + 1
                 )
             }
         }
+    }
+
+    fun refreshVerificationReport() {
+        val profile = _uiState.value.activeProfile
+        val report = HardwareCapabilityRegistry.generateVerificationReport(
+            profile = profile,
+            audioInputs = availableAudioInputs.value,
+            cloudConfigured = appPreferences.value.cloudEndpointUrl.startsWith("https://")
+        )
+        _uiState.update { it.copy(verificationReport = report) }
+        showBanner("Hardware self-test updated (${report.count { e -> e.status == VerificationStatus.SUPPORTED }} supported)")
     }
 
     fun bindPreview(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
@@ -268,10 +347,16 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                     else -> if (_uiState.value.manualSettings.focusMode == FocusMode.MANUAL) "MF" else "AF"
                 }
                 _uiState.update { state ->
+                    val reqShutter = state.manualSettings.shutterSpeedNs
+                        ?: state.manualSettings.shutterAngleDeg?.let {
+                            ShutterPresets.shutterNsFromAngle(it, state.videoConfig.targetFps)
+                        }
                     state.copy(
                         telemetry = state.telemetry.copy(
                             currentIso = snap.iso ?: state.telemetry.currentIso,
+                            requestedIso = state.manualSettings.iso,
                             currentShutterNs = snap.exposureTimeNs ?: state.telemetry.currentShutterNs,
+                            requestedShutterNs = reqShutter,
                             currentAperture = snap.aperture ?: state.activeProfile?.lens?.maxAperture,
                             currentFocalLengthMm = snap.focalLengthMm ?: state.activeProfile?.lens?.focalLengthMm,
                             focusStateLabel = focusStr,
@@ -292,9 +377,15 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val clampedVideo = clampVideoConfigForProfile(_uiState.value.videoConfig, profile)
+        val report = HardwareCapabilityRegistry.generateVerificationReport(
+            profile = profile,
+            audioInputs = availableAudioInputs.value,
+            cloudConfigured = appPreferences.value.cloudEndpointUrl.startsWith("https://")
+        )
         _uiState.update {
             it.copy(
                 activeProfile = profile,
+                verificationReport = report,
                 videoConfig = clampedVideo,
                 manualSettings = it.manualSettings.copy(zoomRatio = 1.0f),
                 rebindVersion = it.rebindVersion + 1
@@ -314,6 +405,10 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { container.settingsRepository.setUiMode(mode) }
     }
 
+    fun setHudHidden(hidden: Boolean) {
+        _uiState.update { it.copy(hudHidden = hidden) }
+    }
+
     fun setShootingMode(mode: ShootingMode) {
         if (_uiState.value.telemetry.isRecording) {
             showBanner("Finish recording before changing mode")
@@ -328,7 +423,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             ShootingMode.CINEMA_VIDEO -> {
                 nextVideo = clampVideoConfigForProfile(nextVideo.copy(targetFps = 24), profile)
                 if (profile?.supportsManualSensor == true) {
-                    nextManual = nextManual.copy(shutterSpeedNs = 20_833_333L)
+                    nextManual = nextManual.copy(shutterSpeedNs = 20_833_333L, shutterAngleDeg = 180f)
                 }
             }
             ShootingMode.SLOW_MOTION -> {
@@ -348,7 +443,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             ShootingMode.LONG_EXPOSURE -> {
                 if (profile?.supportsManualSensor == true) {
                     val maxExp = profile.maxExposureNs.coerceAtMost(2_000_000_000L)
-                    nextManual = nextManual.copy(shutterSpeedNs = maxExp, iso = profile.minIso)
+                    nextManual = nextManual.copy(shutterSpeedNs = maxExp, shutterAngleDeg = null, iso = profile.minIso)
                 } else {
                     showBanner("Manual long exposure requires Camera2 MANUAL_SENSOR support")
                 }
@@ -386,6 +481,64 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun runRackFocus(toPointB: Boolean) {
+        val profile = _uiState.value.activeProfile
+        if (profile?.supportsManualFocus != true) {
+            showBanner("Rack Focus requires Camera2 Manual Focus support")
+            return
+        }
+        if (_uiState.value.manualSettings.lensLocked) {
+            showBanner("Lens is locked")
+            return
+        }
+        rackFocusJob?.cancel()
+        val settings = _uiState.value.manualSettings
+        val startD = settings.focusDistanceDiopters
+        val endD = (if (toPointB) settings.rackFocusPointB else settings.rackFocusPointA)
+            .coerceIn(0f, profile.minimumFocusDistanceDiopters)
+        val duration = settings.rackFocusDurationMs.coerceIn(300L, 5000L)
+        val steps = 24
+        val stepDelay = duration / steps
+        rackFocusJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRackFocusing = true) }
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val smooth = t * t * (3f - 2f * t)
+                val nextDist = startD + (endD - startD) * smooth
+                updateManualSettings {
+                    it.copy(focusMode = FocusMode.MANUAL, focusDistanceDiopters = nextDist)
+                }
+                delay(stepDelay)
+            }
+            _uiState.update { it.copy(isRackFocusing = false) }
+        }
+    }
+
+    fun applyAiExposureSuggestion() {
+        val profile = _uiState.value.activeProfile ?: return
+        val delta = _uiState.value.telemetry.aiInsight.suggestedEvDelta
+        if (delta == 0f) {
+            showBanner("Scene exposure is already balanced")
+            return
+        }
+        val stepEv = profile.aeCompensationStepEv.coerceAtLeast(0.1f)
+        val deltaSteps = (delta / stepEv).toInt()
+        updateManualSettings {
+            val nextSteps = (it.exposureCompensationSteps + deltaSteps)
+                .coerceIn(profile.aeCompensationRange.first, profile.aeCompensationRange.last)
+            it.copy(iso = null, shutterSpeedNs = null, shutterAngleDeg = null, exposureCompensationSteps = nextSteps)
+        }
+        showBanner("Applied AI exposure nudge (${String.format("%+.1f EV", delta)})")
+    }
+
+    fun applyAiWhiteBalanceSuggestion() {
+        val targetK = _uiState.value.telemetry.aiInsight.suggestedKelvin
+        updateManualSettings {
+            it.copy(whiteBalanceMode = WhiteBalanceMode.CUSTOM_KELVIN, kelvinTemp = targetK)
+        }
+        showBanner("Applied AI White Balance (${targetK}K)")
+    }
+
     fun updateVideoConfig(rebindNeeded: Boolean = true, transform: (VideoConfig) -> VideoConfig) {
         val s = _uiState.value
         val updated = clampVideoConfigForProfile(transform(s.videoConfig), s.activeProfile)
@@ -413,8 +566,8 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     fun updateColorGrading(transform: (ColorGradingConfig) -> ColorGradingConfig) {
         val prev = _uiState.value.colorGrading
         val next = transform(prev)
-        val prevActive = prev.lutEnabled || prev.exposureEv != 0f || prev.contrast != 1f || prev.saturation != 1f || prev.temperature != 0f || prev.tint != 0f
-        val nextActive = next.lutEnabled || next.exposureEv != 0f || next.contrast != 1f || next.saturation != 1f || next.temperature != 0f || next.tint != 0f
+        val prevActive = hasGpuGradingActive(prev)
+        val nextActive = hasGpuGradingActive(next)
         val needsRebind = (prevActive != nextActive) || (prev.bakeLutIntoVideo != next.bakeLutIntoVideo)
         _uiState.update {
             it.copy(
@@ -422,6 +575,14 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                 rebindVersion = if (needsRebind) it.rebindVersion + 1 else it.rebindVersion
             )
         }
+    }
+
+    private fun hasGpuGradingActive(g: ColorGradingConfig): Boolean {
+        return g.lutEnabled || g.exposureEv != 0f || g.contrast != 1f || g.saturation != 1f ||
+            g.temperature != 0f || g.tint != 0f || g.highlights != 0f || g.shadows != 0f ||
+            g.lift != 0f || g.gamma != 1f || g.gain != 1f || g.redGain != 1f ||
+            g.greenGain != 1f || g.blueGain != 1f || g.sharpness > 0f ||
+            g.flipHorizontal || g.flipVertical
     }
 
     fun updateAudioConfig(transform: (AudioConfig) -> AudioConfig) {
@@ -437,6 +598,10 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun tapToFocus(previewView: PreviewView, x: Float, y: Float) {
+        if (_uiState.value.manualSettings.lensLocked) {
+            showBanner("Lens focus locked")
+            return
+        }
         container.cameraSessionController.tapToFocusAndMeter(
             previewView = previewView,
             x = x,
@@ -445,8 +610,49 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun executeFunctionKey(action: FunctionKeyAction) {
+        when (action) {
+            FunctionKeyAction.TOGGLE_PEAKING -> updateMonitoringConfig { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) }
+            FunctionKeyAction.TOGGLE_ZEBRA -> updateMonitoringConfig { it.copy(zebraEnabled = !it.zebraEnabled) }
+            FunctionKeyAction.TOGGLE_FALSE_COLOR -> updateMonitoringConfig { it.copy(falseColorEnabled = !it.falseColorEnabled) }
+            FunctionKeyAction.TOGGLE_LUT -> updateColorGrading { it.copy(lutEnabled = !it.lutEnabled) }
+            FunctionKeyAction.TOGGLE_MAGNIFICATION -> updateMonitoringConfig { it.copy(focusMagnification = !it.focusMagnification) }
+            FunctionKeyAction.RACK_FOCUS -> runRackFocus(toPointB = true)
+            FunctionKeyAction.TOGGLE_AE_LOCK -> updateManualSettings { it.copy(aeLocked = !it.aeLocked) }
+            FunctionKeyAction.TOGGLE_AF_LOCK -> updateManualSettings { it.copy(focusLocked = !it.focusLocked) }
+            FunctionKeyAction.MARK_TIMECODE -> showBanner("Marked Timecode ${_uiState.value.telemetry.embeddedTimecode}")
+        }
+    }
+
+    fun handleVolumeKeyPressed(): Boolean {
+        val shortcut = appPreferences.value.volumeShortcut
+        return when (shortcut) {
+            VolumeKeyShortcut.SYSTEM_VOLUME -> false
+            VolumeKeyShortcut.SHUTTER_OR_RECORD -> {
+                if (_uiState.value.shootingMode.isVideoBased || _uiState.value.audioConfig.audioOnlyMode) {
+                    toggleRecording()
+                } else {
+                    capturePhotoOrPanorama()
+                }
+                true
+            }
+            VolumeKeyShortcut.ZOOM_STEP -> {
+                val maxZ = _uiState.value.activeProfile?.zoomRange?.endInclusive ?: 4f
+                updateManualSettings {
+                    val nextZ = if (it.zoomRatio >= 2.0f) 1.0f else (it.zoomRatio + 0.5f).coerceAtMost(maxZ)
+                    it.copy(zoomRatio = nextZ)
+                }
+                true
+            }
+        }
+    }
+
     fun capturePhotoOrPanorama() {
         val s = _uiState.value
+        if (!ProxyVideoEngine.hasSufficientStorage(s.telemetry.availableStorageBytes)) {
+            showBanner("Low storage (<150 MB free) — free space before capturing")
+            return
+        }
         val ic = container.cameraSessionController.imageCapture
         if (ic == null) {
             showBanner("Switch to a photo mode or wait for camera ready")
@@ -469,6 +675,49 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val profile = s.activeProfile
+        if ((s.shootingMode == ShootingMode.HDR || s.photoConfig.exposureBracketingEnabled) && profile != null) {
+            viewModelScope.launch {
+                showBanner("Capturing 3-frame bracketed HDR...")
+                val res = container.photoEngine.captureHdrBracketed(
+                    imageCapture = ic,
+                    executor = container.cameraSessionController.getCaptureExecutor(),
+                    aeCompRange = profile.aeCompensationRange,
+                    setEvCompensation = { ev ->
+                        updateManualSettings { it.copy(iso = null, shutterSpeedNs = null, exposureCompensationSteps = ev) }
+                    },
+                    restoreEv = s.manualSettings.exposureCompensationSteps
+                )
+                val uri = res.uris.firstOrNull()
+                if (uri != null) {
+                    recordCaptureMetadata(uri, isVideo = false)
+                    _uiState.update { it.copy(lastCapturedUri = uri) }
+                    showBanner("Saved ${res.formatLabel}")
+                } else {
+                    showBanner(res.errorMessage ?: "HDR fusion failed")
+                }
+            }
+            return
+        }
+
+        if (s.shootingMode == ShootingMode.NIGHT && profile?.supportsNightExtension != true) {
+            viewModelScope.launch {
+                showBanner("Capturing 4-frame Night noise stack...")
+                val res = container.photoEngine.captureNightStack(
+                    imageCapture = ic,
+                    executor = container.cameraSessionController.getCaptureExecutor()
+                )
+                val uri = res.uris.firstOrNull()
+                if (uri != null) {
+                    recordCaptureMetadata(uri, isVideo = false)
+                    _uiState.update { it.copy(lastCapturedUri = uri) }
+                    showBanner("Saved ${res.formatLabel}")
+                } else {
+                    showBanner(res.errorMessage ?: "Night stack failed")
+                }
+            }
+            return
+        }
+
         viewModelScope.launch {
             val result = container.photoEngine.capturePhoto(
                 imageCapture = ic,
@@ -508,10 +757,25 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun playRecordingCueTone(start: Boolean) {
+        if (!appPreferences.value.recordingSoundCue) return
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
+            tg.startTone(if (start) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_BEEP2, 110)
+        }
+    }
+
     fun toggleRecording() {
         val s = _uiState.value
+        val isStopping = s.telemetry.isRecording
+        if (!isStopping && !ProxyVideoEngine.hasSufficientStorage(s.telemetry.availableStorageBytes)) {
+            showBanner("Low storage (<150 MB free) — cannot start recording")
+            return
+        }
+
         if (s.audioConfig.audioOnlyMode) {
             if (container.audioEngine.meterState.value.isRecordingAudioOnly) {
+                playRecordingCueTone(false)
                 val uri = container.audioEngine.stopAudioOnlyRecording(s.audioConfig)
                 _uiState.update { it.copy(telemetry = it.telemetry.copy(isRecording = false)) }
                 if (uri != null) {
@@ -522,6 +786,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                     showBanner("Grant microphone permission for audio recording")
                     return
                 }
+                playRecordingCueTone(true)
                 container.audioEngine.startAudioOnlyRecording(viewModelScope, s.audioConfig)
                 _uiState.update { it.copy(telemetry = it.telemetry.copy(isRecording = true, recordingDurationMs = 0L)) }
             }
@@ -538,13 +803,24 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (container.videoEngine.isRecording()) {
+            playRecordingCueTone(false)
             container.videoEngine.stopRecording()
             return
         }
 
         if (isFallbackVideoRecording) {
+            playRecordingCueTone(false)
             stopFallbackVideoRecording()
             return
+        }
+
+        playRecordingCueTone(true)
+        recordingStartTimecode = ShutterPresets.formatTimecode(System.currentTimeMillis() % 86_400_000L, s.videoConfig.targetFps)
+        if (s.videoConfig.proxyRecordingEnabled) {
+            isProxyActiveForSession = container.proxyEngine.startProxySession(
+                fps = s.videoConfig.targetFps,
+                vertical = s.videoConfig.verticalRecording
+            )
         }
 
         val vc = container.cameraSessionController.videoCapture
@@ -559,55 +835,63 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     private fun startFallbackVideoRecording() {
         val s = _uiState.value
         val res = s.videoConfig.resolution
+        val w = if (s.videoConfig.verticalRecording) res.height.coerceAtMost(720) else res.width.coerceAtMost(1280)
+        val h = if (s.videoConfig.verticalRecording) res.width.coerceAtMost(1280) else res.height.coerceAtMost(720)
         val started = container.timeLapseEngine.startSession(
-            targetWidth = res.width.coerceAtMost(1280),
-            targetHeight = res.height.coerceAtMost(720),
+            targetWidth = w,
+            targetHeight = h,
             fps = s.videoConfig.targetFps.coerceIn(15, 30),
-            bitrateMbps = s.videoConfig.bitrateMbps
+            bitrateMbps = s.videoConfig.bitrateMbps.coerceAtMost(appPreferences.value.performanceProfile.maxBitrateCapMbps)
         )
         if (!started) {
+            isProxyActiveForSession = false
+            container.proxyEngine.stopAndDiscard()
             showBanner("Unable to initialize MediaCodec fallback recorder")
             return
         }
         isFallbackVideoRecording = true
-        val startTimeNs = System.nanoTime()
-        monitoringAnalyzer.onRawVideoFrame = { image ->
-            if (isFallbackVideoRecording) {
-                val ptsUs = ((System.nanoTime() - startTimeNs) / 1000L).coerceAtLeast(0L)
-                container.timeLapseEngine.appendYuv420ImageProxy(image, ptsUs)
-            }
-        }
         _uiState.update {
-            it.copy(telemetry = it.telemetry.copy(isRecording = true, recordingDurationMs = 0L, droppedFrames = 0))
+            it.copy(
+                telemetry = it.telemetry.copy(
+                    isRecording = true,
+                    recordingDurationMs = 0L,
+                    droppedFrames = 0,
+                    embeddedTimecode = recordingStartTimecode
+                )
+            )
         }
         fallbackVideoJob = viewModelScope.launch {
             val startMs = System.currentTimeMillis()
             while (isActive && isFallbackVideoRecording) {
+                val elapsed = System.currentTimeMillis() - startMs
+                val tc = ShutterPresets.formatTimecode(elapsed, s.videoConfig.targetFps)
                 _uiState.update {
-                    it.copy(telemetry = it.telemetry.copy(recordingDurationMs = System.currentTimeMillis() - startMs))
+                    it.copy(telemetry = it.telemetry.copy(recordingDurationMs = elapsed, embeddedTimecode = tc))
                 }
-                delay(250L)
+                delay(120L)
             }
         }
     }
 
     private fun stopFallbackVideoRecording() {
         isFallbackVideoRecording = false
-        monitoringAnalyzer.onRawVideoFrame = null
         fallbackVideoJob?.cancel()
         fallbackVideoJob = null
         val s = _uiState.value
         viewModelScope.launch {
+            val proxyUri = if (isProxyActiveForSession) container.proxyEngine.finishProxySession() else null
+            isProxyActiveForSession = false
             val uri = container.timeLapseEngine.finishAndSaveToMediaStore("CinePro_${s.videoConfig.resolution.label}")
             _uiState.update {
                 it.copy(
                     telemetry = it.telemetry.copy(isRecording = false),
-                    lastCapturedUri = uri ?: it.lastCapturedUri
+                    lastCapturedUri = uri ?: it.lastCapturedUri,
+                    lastProxyUri = proxyUri ?: it.lastProxyUri
                 )
             }
             if (uri != null) {
-                recordCaptureMetadata(uri, isVideo = true)
-                showBanner("Video saved to Movies/CinePro")
+                recordCaptureMetadata(uri, isVideo = true, proxyUri = proxyUri)
+                showBanner(if (proxyUri != null) "Video + Proxy MP4 saved" else "Video saved to Movies/CinePro")
             } else {
                 showBanner("No video frames captured")
             }
@@ -637,40 +921,67 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                     }
                     _uiState.update {
                         it.copy(
-                            telemetry = it.telemetry.copy(isRecording = true, recordingDurationMs = 0L, droppedFrames = 0)
+                            telemetry = it.telemetry.copy(
+                                isRecording = true,
+                                recordingDurationMs = 0L,
+                                droppedFrames = 0,
+                                embeddedTimecode = recordingStartTimecode
+                            )
                         )
                     }
                 },
                 onProgress = { durMs, _, _ ->
+                    val tc = ShutterPresets.formatTimecode(durMs, s.videoConfig.targetFps)
                     _uiState.update {
-                        it.copy(telemetry = it.telemetry.copy(recordingDurationMs = durMs))
+                        it.copy(telemetry = it.telemetry.copy(recordingDurationMs = durMs, embeddedTimecode = tc))
                     }
                 },
                 onFinalized = { uri, err, splitNext ->
                     viewModelScope.launch {
                         currentRecoveryId?.let { container.database.recoveryDao().markCompleted(it) }
                         currentRecoveryId = null
-                    }
-                    _uiState.update {
-                        it.copy(
-                            telemetry = it.telemetry.copy(isRecording = false),
-                            lastCapturedUri = uri ?: it.lastCapturedUri
-                        )
-                    }
-                    if (uri != null) {
-                        viewModelScope.launch { recordCaptureMetadata(uri, isVideo = true) }
-                    }
-                    if (err != null) {
-                        showBanner(err)
-                    } else if (splitNext) {
-                        currentSegmentIndex++
-                        startVideoSegment(vc)
-                    } else {
-                        showBanner("Video saved to Movies/CinePro")
+                        val proxyUri = if (!splitNext && isProxyActiveForSession) {
+                            isProxyActiveForSession = false
+                            container.proxyEngine.finishProxySession()
+                        } else null
+
+                        _uiState.update {
+                            it.copy(
+                                telemetry = it.telemetry.copy(isRecording = false),
+                                lastCapturedUri = uri ?: it.lastCapturedUri,
+                                lastProxyUri = proxyUri ?: it.lastProxyUri
+                            )
+                        }
+                        if (uri != null) {
+                            recordCaptureMetadata(uri, isVideo = true, proxyUri = proxyUri)
+                            maybeEnqueueOptionalCloudUpload(proxyUri ?: uri, isProxy = proxyUri != null)
+                        }
+                        if (err != null) {
+                            showBanner(err)
+                        } else if (splitNext) {
+                            currentSegmentIndex++
+                            startVideoSegment(vc)
+                        } else {
+                            showBanner(if (proxyUri != null) "Saved Primary + Proxy MP4" else "Video saved to Movies/CinePro")
+                        }
                     }
                 }
             )
         )
+    }
+
+    private suspend fun maybeEnqueueOptionalCloudUpload(uri: Uri, isProxy: Boolean) {
+        val prefs = appPreferences.value
+        if (prefs.cloudUploadConsent && prefs.cloudEndpointUrl.startsWith("https://")) {
+            container.cloudSyncManager.enqueueOptionalUpload(
+                mediaUri = uri,
+                isProxy = isProxy,
+                endpointUrl = prefs.cloudEndpointUrl,
+                consent = prefs.cloudUploadConsent,
+                wifiOnly = prefs.cloudWifiOnly,
+                proxyOnly = prefs.cloudProxyOnly
+            )
+        }
     }
 
     private fun startTimeLapse() {
@@ -687,6 +998,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             showBanner("Unable to initialize MediaCodec Time-Lapse encoder")
             return
         }
+        playRecordingCueTone(true)
         _uiState.update {
             it.copy(
                 isTimeLapseRunning = true,
@@ -708,10 +1020,14 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                     container.timeLapseEngine.appendBitmapFrame(bmp)
                     bmp.recycle()
                     val count = _uiState.value.timeLapseFramesCaptured + 1
+                    val elapsed = System.currentTimeMillis() - startMs
                     _uiState.update {
                         it.copy(
                             timeLapseFramesCaptured = count,
-                            telemetry = it.telemetry.copy(recordingDurationMs = System.currentTimeMillis() - startMs)
+                            telemetry = it.telemetry.copy(
+                                recordingDurationMs = elapsed,
+                                embeddedTimecode = ShutterPresets.formatTimecode(elapsed, s.videoConfig.timeLapseOutputFps)
+                            )
                         )
                     }
                 }
@@ -727,6 +1043,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     private fun stopTimeLapse() {
         timeLapseJob?.cancel()
         timeLapseJob = null
+        playRecordingCueTone(false)
         viewModelScope.launch {
             val prefix = if (_uiState.value.shootingMode == ShootingMode.HYPERLAPSE) {
                 "CinePro_Hyperlapse"
@@ -817,6 +1134,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             container.database.presetDao().upsert(
                 CameraPresetEntity(
                     name = name.trim().ifBlank { "Custom Preset" },
+                    category = "User Custom",
                     isBuiltIn = false,
                     shootingMode = s.shootingMode.name,
                     videoResolution = s.videoConfig.resolution.name,
@@ -903,16 +1221,114 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun exportCurrentGradeToCubeUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val g = _uiState.value.colorGrading
+            val lut = if (g.lutEnabled) {
+                _uiState.value.availableLuts.firstOrNull { it.id == g.activeLutId }
+            } else null
+            val exportLut = lut ?: LutEngine.buildGradedCubeLut(
+                name = "CinePro_Grade",
+                exposureEv = g.exposureEv,
+                contrast = g.contrast,
+                saturation = g.saturation,
+                lift = g.lift,
+                gamma = g.gamma,
+                gain = g.gain,
+                redGain = g.redGain,
+                greenGain = g.greenGain,
+                blueGain = g.blueGain
+            )
+            val ok = runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    LutEngine.exportCubeFile(exportLut, out).getOrThrow()
+                }
+            }.isSuccess
+            showBanner(if (ok) "Exported .cube LUT: ${exportLut.name}" else "Failed to export .cube LUT")
+        }
+    }
+
     fun deleteCustomLut(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
             container.database.customLutDao().deleteById(id)
         }
     }
 
-    private suspend fun recordCaptureMetadata(uri: Uri, isVideo: Boolean) {
+    // RTMP Live Streaming Controls
+    fun startRtmpStream(rtmpUrl: String, streamKey: String, bitrateKbps: Int) {
+        val vc = _uiState.value.videoConfig
+        container.rtmpEngine.startStream(
+            scope = viewModelScope,
+            rtmpUrl = rtmpUrl,
+            streamKeyOverride = streamKey.takeIf { it.isNotBlank() },
+            width = vc.resolution.width.coerceAtMost(1920),
+            height = vc.resolution.height.coerceAtMost(1080),
+            fps = vc.targetFps.coerceIn(24, 60),
+            bitrateKbps = bitrateKbps
+        )
+    }
+
+    fun stopRtmpStream() {
+        container.rtmpEngine.stopStream()
+    }
+
+    fun saveStreamProfile(name: String, platform: String, rtmpUrl: String, bitrateKbps: Int) {
+        viewModelScope.launch {
+            container.database.productionDao().upsertStreamProfile(
+                StreamProfileEntity(name = name, platform = platform, rtmpUrl = rtmpUrl, bitrateKbps = bitrateKbps)
+            )
+            showBanner("Saved RTMP profile: $name")
+        }
+    }
+
+    // Remote Multi-Camera LAN Controls
+    fun startRemoteHost() {
+        container.remoteEngine.startHostServer(
+            scope = viewModelScope,
+            statusJsonProvider = {
+                val s = _uiState.value
+                """{"mode":"${s.shootingMode.name}","recording":${s.telemetry.isRecording},"tc":"${s.telemetry.embeddedTimecode}"}"""
+            },
+            onRemoteCommand = { cmd ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    when {
+                        cmd == "RECORD" && !_uiState.value.telemetry.isRecording -> toggleRecording()
+                        cmd == "STOP" && _uiState.value.telemetry.isRecording -> toggleRecording()
+                        cmd == "PHOTO" -> capturePhotoOrPanorama()
+                        cmd.startsWith("ZOOM:") -> {
+                            val z = cmd.substringAfter("ZOOM:").toFloatOrNull()
+                            if (z != null) updateManualSettings { it.copy(zoomRatio = z) }
+                        }
+                        cmd.startsWith("ISO:") -> {
+                            val i = cmd.substringAfter("ISO:").toIntOrNull()
+                            if (i != null) updateManualSettings { it.copy(iso = i) }
+                        }
+                    }
+                    showBanner("Remote command executed: $cmd")
+                }
+            }
+        )
+    }
+
+    fun stopRemoteHost() {
+        container.remoteEngine.stopHostServer()
+    }
+
+    fun connectRemotePeer(hostIp: String, pin: String) {
+        container.remoteEngine.connectAndSyncPeer(viewModelScope, hostIp = hostIp, pin = pin)
+    }
+
+    fun sendRemotePeerCommand(cmd: String) {
+        container.remoteEngine.sendRemoteCommand(viewModelScope, cmd) { ack ->
+            showBanner("Peer response: $ack")
+        }
+    }
+
+    private suspend fun recordCaptureMetadata(uri: Uri, isVideo: Boolean, proxyUri: Uri? = null) {
         val s = _uiState.value
         val t = s.telemetry
         val prof = s.activeProfile
+        val tc = t.embeddedTimecode
         container.galleryRepository.recordMetadata(
             CaptureMetadataEntity(
                 mediaUri = uri.toString(),
@@ -929,11 +1345,26 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                 exposureComp = "${s.manualSettings.exposureCompensationSteps} steps",
                 codec = if (isVideo) s.videoConfig.codec.label else s.photoConfig.format.label,
                 bitrate = if (isVideo) "${s.videoConfig.bitrateMbps} Mbps (${s.videoConfig.bitrateMode.label})" else null,
-                colorSpace = if (isVideo && s.videoConfig.hdrEnabled && prof?.supports10Bit == true) "BT.2020 HLG 10-bit" else "Rec.709 / sRGB",
+                colorSpace = if (isVideo && s.videoConfig.hdrEnabled && prof?.supports10Bit == true) "BT.2020 HLG 10-bit" else s.colorGrading.colorSpace.label,
                 audioFormat = if (isVideo && s.audioConfig.enabled) "${s.audioConfig.format.label} ${s.audioConfig.sampleRate / 1000}kHz" else null,
+                timecode = tc,
+                proxyUri = proxyUri?.toString(),
                 durationMs = if (isVideo) t.recordingDurationMs else null
             )
         )
+        if (isVideo) {
+            container.database.productionDao().insertSession(
+                RecordingSessionEntity(
+                    clipName = "Clip_${tc.replace(":", "")}",
+                    startTimecode = recordingStartTimecode,
+                    endTimecode = tc,
+                    primaryUri = uri.toString(),
+                    proxyUri = proxyUri?.toString(),
+                    droppedFrames = t.droppedFrames,
+                    durationMs = t.recordingDurationMs
+                )
+            )
+        }
     }
 
     private fun clampVideoConfigForProfile(
@@ -980,7 +1411,11 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         isFallbackVideoRecording = false
-        monitoringAnalyzer.onRawVideoFrame = null
+        isProxyActiveForSession = false
+        container.proxyEngine.stopAndDiscard()
+        container.rtmpEngine.stopStream()
+        container.remoteEngine.stopHostServer()
+        rackFocusJob?.cancel()
         fallbackVideoJob?.cancel()
         timeLapseJob?.cancel()
         container.audioEngine.stopMonitoring()
