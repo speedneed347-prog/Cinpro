@@ -33,6 +33,8 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.lang.ref.WeakReference
+import kotlin.math.hypot
 
 data class CameraUiState(
     val isInitializing: Boolean = true,
@@ -51,6 +53,8 @@ data class CameraUiState(
     val colorGrading: ColorGradingConfig = ColorGradingConfig(),
     val audioConfig: AudioConfig = AudioConfig(),
     val portraitConfig: PortraitConfig = PortraitConfig(),
+    val smartTrackingConfig: SmartTrackingConfig = SmartTrackingConfig(),
+    val trackedSubject: TrackedSubjectState = TrackedSubjectState(),
     val telemetry: LiveTelemetry = LiveTelemetry(),
     val availableLuts: List<CubeLut3D> = LutEngine.builtInLuts,
     val presets: List<CameraPresetEntity> = emptyList(),
@@ -115,6 +119,9 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     private var currentSegmentIndex = 1
     private var recordingStartTimecode = "00:00:00:00"
     private var lastAiEvalMs = 0L
+    private var lastPreviewViewRef: WeakReference<PreviewView>? = null
+    private var lastTrackedAfPoint: NormalizedPoint? = null
+    private var lastTrackedAfTimeMs = 0L
 
     val monitoringAnalyzer = MonitoringAnalyzer(
         configProvider = { _uiState.value.monitoringConfig },
@@ -139,6 +146,9 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             }
             container.rtmpEngine.onPreviewFrame(image)
         }
+        onTrackingFrame = { image, faces ->
+            container.smartTrackerEngine.processAnalysisFrame(image, faces)
+        }
         onTelemetryFrameAnalyzed = { frameData ->
             val now = System.currentTimeMillis()
             if (now - lastAiEvalMs >= 450L) {
@@ -159,6 +169,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(supportedSampleRates = container.audioEngine.detectSupportedSampleRates()) }
         observeLocalStores()
         observeSystemAndAudio()
+        observeSmartTracking()
     }
 
     private fun observeLocalStores() {
@@ -213,6 +224,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
     private fun observeSystemAndAudio() {
         viewModelScope.launch {
             container.telemetryMonitor.observeSystemHealth().collect { health ->
+                container.smartTrackerEngine.updateDevicePressure(health.isThermalWarning || health.lowMemoryPressure)
                 _uiState.update {
                     it.copy(
                         telemetry = it.telemetry.copy(
@@ -235,6 +247,12 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         }
 
         viewModelScope.launch {
+            container.telemetryMonitor.motionTelemetry.collect { motion ->
+                container.smartTrackerEngine.updateMotion(motion)
+            }
+        }
+
+        viewModelScope.launch {
             container.audioEngine.meterState.collect { audio: AudioMeterState ->
                 _uiState.update {
                     it.copy(
@@ -248,6 +266,50 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
                             isBluetoothAudioActive = audio.isBluetooth
                         )
                     )
+                }
+            }
+        }
+    }
+
+    private fun observeSmartTracking() {
+        viewModelScope.launch {
+            container.smartTrackerEngine.state.collect { subj ->
+                _uiState.update { state ->
+                    val isLocked = subj.status == TrackingStatus.LOCKED || subj.status == TrackingStatus.MANUAL_HOLD
+                    state.copy(
+                        trackedSubject = subj,
+                        telemetry = state.telemetry.copy(
+                            aiInsight = state.telemetry.aiInsight.copy(trackingSubjectLocked = isLocked)
+                        )
+                    )
+                }
+
+                // Follow AF onto tracked subject center if subject moves >12% and AF is not manually locked
+                val s = _uiState.value
+                val box = subj.displayBox
+                if (s.smartTrackingConfig.enabled &&
+                    (subj.status == TrackingStatus.LOCKED || subj.status == TrackingStatus.MANUAL_HOLD) &&
+                    box != null &&
+                    !s.manualSettings.focusLocked &&
+                    !s.manualSettings.lensLocked &&
+                    s.manualSettings.focusMode != FocusMode.MANUAL
+                ) {
+                    val pv = lastPreviewViewRef?.get()
+                    val now = System.currentTimeMillis()
+                    val cx = box.centerX.coerceIn(0.05f, 0.95f)
+                    val cy = box.centerY.coerceIn(0.05f, 0.95f)
+                    val prev = lastTrackedAfPoint
+                    val movedDist = if (prev != null) hypot(cx - prev.x, cy - prev.y) else 1f
+                    if (pv != null && pv.width > 0 && pv.height > 0 && movedDist > 0.12f && now - lastTrackedAfTimeMs >= 900L) {
+                        lastTrackedAfPoint = NormalizedPoint(cx, cy)
+                        lastTrackedAfTimeMs = now
+                        container.cameraSessionController.tapToFocusAndMeter(
+                            previewView = pv,
+                            x = cx * pv.width,
+                            y = cy * pv.height,
+                            lockFocusAndAe = false
+                        )
+                    }
                 }
             }
         }
@@ -315,6 +377,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         val s = _uiState.value
         val profile = s.activeProfile ?: return
         if (!s.cameraPermissionGranted) return
+        lastPreviewViewRef = WeakReference(previewView)
 
         container.cameraSessionController.bindCameraSession(
             lifecycleOwner = lifecycleOwner,
@@ -325,12 +388,14 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             videoConfig = s.videoConfig,
             photoConfig = s.photoConfig,
             colorGrading = s.colorGrading,
+            smartTracking = s.smartTrackingConfig,
             analyzer = monitoringAnalyzer,
             gradingProvider = { _uiState.value.colorGrading },
             lutProvider = {
                 val g = _uiState.value.colorGrading
                 _uiState.value.availableLuts.firstOrNull { it.id == g.activeLutId }
             },
+            framingProvider = { container.smartTrackerEngine.getCurrentFraming() },
             onLiveResult = { snap ->
                 lastLiveSnapshot = snap
                 if (_uiState.value.manualSettings.iso == null && snap.iso != null) {
@@ -597,7 +662,43 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(portraitConfig = transform(it.portraitConfig)) }
     }
 
+    fun updateSmartTracking(transform: (SmartTrackingConfig) -> SmartTrackingConfig) {
+        val prev = _uiState.value.smartTrackingConfig
+        val next = transform(prev)
+        val prevVideoTarget = prev.enabled &&
+            (prev.centerLockEnabled || prev.stabilizationLevel != StabilizationLevel.LOW) &&
+            !prev.preserveOriginalVideo
+        val nextVideoTarget = next.enabled &&
+            (next.centerLockEnabled || next.stabilizationLevel != StabilizationLevel.LOW) &&
+            !next.preserveOriginalVideo
+        val needsRebind = (prev.enabled != next.enabled) || (prevVideoTarget != nextVideoTarget)
+
+        container.smartTrackerEngine.updateConfig(next)
+        _uiState.update {
+            it.copy(
+                smartTrackingConfig = next,
+                rebindVersion = if (needsRebind) it.rebindVersion + 1 else it.rebindVersion
+            )
+        }
+    }
+
+    fun resetSmartTrackingFraming() {
+        container.smartTrackerEngine.resetFraming()
+        showBanner("Center framing reset")
+    }
+
+    fun unlockSmartTrackingSubject() {
+        container.smartTrackerEngine.unlockSubject()
+        lastTrackedAfPoint = null
+        showBanner("Tracking target unlocked")
+    }
+
     fun tapToFocus(previewView: PreviewView, x: Float, y: Float) {
+        if (_uiState.value.smartTrackingConfig.enabled && previewView.width > 0 && previewView.height > 0) {
+            val nx = (x / previewView.width.toFloat()).coerceIn(0f, 1f)
+            val ny = (y / previewView.height.toFloat()).coerceIn(0f, 1f)
+            container.smartTrackerEngine.lockSubjectAtScreenPoint(nx, ny)
+        }
         if (_uiState.value.manualSettings.lensLocked) {
             showBanner("Lens focus locked")
             return
@@ -621,6 +722,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
             FunctionKeyAction.TOGGLE_AE_LOCK -> updateManualSettings { it.copy(aeLocked = !it.aeLocked) }
             FunctionKeyAction.TOGGLE_AF_LOCK -> updateManualSettings { it.copy(focusLocked = !it.focusLocked) }
             FunctionKeyAction.MARK_TIMECODE -> showBanner("Marked Timecode ${_uiState.value.telemetry.embeddedTimecode}")
+            FunctionKeyAction.TOGGLE_SMART_TRACK -> updateSmartTracking { it.copy(enabled = !it.enabled) }
         }
     }
 
@@ -1410,6 +1512,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        lastPreviewViewRef = null
         isFallbackVideoRecording = false
         isProxyActiveForSession = false
         container.proxyEngine.stopAndDiscard()
@@ -1420,6 +1523,7 @@ class CineProViewModel(application: Application) : AndroidViewModel(application)
         timeLapseJob?.cancel()
         container.audioEngine.stopMonitoring()
         container.telemetryMonitor.stopOrientationSensor()
+        container.smartTrackerEngine.release()
         container.cameraSessionController.release()
     }
 }

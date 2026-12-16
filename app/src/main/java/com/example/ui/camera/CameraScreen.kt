@@ -17,6 +17,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -209,7 +210,9 @@ fun CameraScreen(
                 telemetry = state.telemetry,
                 portraitModeActive = state.shootingMode == ShootingMode.PORTRAIT,
                 hardwareBokehActive = state.activeProfile?.supportsBokehExtension == true,
-                portraitBlurIntensity = state.portraitConfig.backgroundBlurIntensity
+                portraitBlurIntensity = state.portraitConfig.backgroundBlurIntensity,
+                smartTrackingConfig = state.smartTrackingConfig,
+                trackedSubject = state.trackedSubject
             )
 
             // Tap-to-focus reticle
@@ -344,6 +347,7 @@ fun CameraScreen(
                 ProRightToolRail(
                     activeSheet = activeSheet,
                     lutEnabled = state.colorGrading.lutEnabled,
+                    smartTrackEnabled = state.smartTrackingConfig.enabled,
                     isStreaming = rtmpState.status == RtmpStreamStatus.LIVE || remoteState.isHostRunning || remoteState.peerConnected,
                     onSelectSheet = { sheet ->
                         activeSheet = if (activeSheet == sheet) ActiveControlSheet.NONE else sheet
@@ -401,6 +405,32 @@ fun CameraScreen(
                             color = TungstenWhite,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
+                    }
+                }
+
+                if (state.smartTrackingConfig.enabled && state.trackedSubject.lostAlertActive) {
+                    Surface(
+                        color = TallyCrimsonContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.border(1.dp, TallyCrimson, RoundedCornerShape(10.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Tracking Lost — Tap new subject or Reset",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TungstenWhite
+                            )
+                            TextButton(onClick = viewModel::resetSmartTrackingFraming) {
+                                Text("Reset", color = CinemaAmber)
+                            }
+                            TextButton(onClick = viewModel::unlockSmartTrackingSubject) {
+                                Text("Clear", color = OpticalCyan)
+                            }
+                        }
                     }
                 }
 
@@ -508,6 +538,13 @@ fun CameraScreen(
                             onApplyKelvin = viewModel::applyAiWhiteBalanceSuggestion,
                             onClose = { activeSheet = ActiveControlSheet.NONE }
                         )
+                        ActiveControlSheet.SMART_TRACKING -> SmartObjectLockSheet(
+                            state = state,
+                            onUpdateTracking = viewModel::updateSmartTracking,
+                            onResetFraming = viewModel::resetSmartTrackingFraming,
+                            onUnlockSubject = viewModel::unlockSmartTrackingSubject,
+                            onClose = { activeSheet = ActiveControlSheet.NONE }
+                        )
                         ActiveControlSheet.NONE -> Unit
                     }
                 }
@@ -519,6 +556,9 @@ fun CameraScreen(
                         f2Action = prefs.f2Action,
                         f3Action = prefs.f3Action,
                         onRunFunctionKey = viewModel::executeFunctionKey,
+                        onToggleSmartTrack = {
+                            viewModel.updateSmartTracking { it.copy(enabled = !it.enabled) }
+                        },
                         onApplyAiEv = viewModel::applyAiExposureSuggestion,
                         onSelectLens = viewModel::selectLens,
                         onFlipCamera = viewModel::flipFrontRear,
@@ -689,6 +729,7 @@ private fun TopStatusHudBar(
 private fun ProRightToolRail(
     activeSheet: ActiveControlSheet,
     lutEnabled: Boolean,
+    smartTrackEnabled: Boolean,
     isStreaming: Boolean,
     onSelectSheet: (ActiveControlSheet) -> Unit,
     modifier: Modifier = Modifier
@@ -698,9 +739,16 @@ private fun ProRightToolRail(
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xCC0D1119))
             .border(1.dp, CinemaBorder, RoundedCornerShape(14.dp))
+            .verticalScroll(rememberScrollState())
             .padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        RailIcon(
+            icon = Icons.Default.CenterFocusStrong,
+            label = "Track",
+            selected = activeSheet == ActiveControlSheet.SMART_TRACKING || smartTrackEnabled,
+            onClick = { onSelectSheet(ActiveControlSheet.SMART_TRACKING) }
+        )
         RailIcon(
             icon = Icons.Default.Tune,
             label = "Manual",
@@ -777,6 +825,7 @@ private fun BottomControlDeck(
     f2Action: FunctionKeyAction,
     f3Action: FunctionKeyAction,
     onRunFunctionKey: (FunctionKeyAction) -> Unit,
+    onToggleSmartTrack: () -> Unit,
     onApplyAiEv: () -> Unit,
     onSelectLens: (CameraHardwareProfile) -> Unit,
     onFlipCamera: () -> Unit,
@@ -798,7 +847,7 @@ private fun BottomControlDeck(
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Pro Function Keys (F1 / F2 / F3) + AI Quick Suggestion
+        // Pro Function Keys (F1 / F2 / F3) + Smart Track Pill + AI Quick Suggestion
         if (state.uiMode == UiMode.PRO_CINEMA) {
             Row(
                 modifier = Modifier
@@ -807,6 +856,21 @@ private fun BottomControlDeck(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Surface(
+                    color = if (state.smartTrackingConfig.enabled) ScopeEmerald.copy(alpha = 0.22f) else CinemaSlate,
+                    shape = RoundedCornerShape(10.dp),
+                    onClick = onToggleSmartTrack,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("smart_track_quick_pill")
+                ) {
+                    Text(
+                        text = if (state.smartTrackingConfig.enabled) "TRACK: ON" else "TRACK: OFF",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.smartTrackingConfig.enabled) ScopeEmerald else MistGrey,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
                 FunctionQuickPill("F1: ${f1Action.label}", onClick = { onRunFunctionKey(f1Action) })
                 FunctionQuickPill("F2: ${f2Action.label}", onClick = { onRunFunctionKey(f2Action) })
                 FunctionQuickPill("F3: ${f3Action.label}", onClick = { onRunFunctionKey(f3Action) })

@@ -35,6 +35,8 @@ fun ViewfinderMonitoringOverlay(
     portraitModeActive: Boolean,
     hardwareBokehActive: Boolean,
     portraitBlurIntensity: Float,
+    smartTrackingConfig: SmartTrackingConfig = SmartTrackingConfig(),
+    trackedSubject: TrackedSubjectState = TrackedSubjectState(),
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -169,20 +171,122 @@ fun ViewfinderMonitoringOverlay(
                     style = Stroke(3f)
                 )
             }
+
+            // Smart Object Lock & Center Framing Target Overlay
+            if (smartTrackingConfig.enabled) {
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                if (smartTrackingConfig.centerLockEnabled) {
+                    val dzRadius = min(w, h) * smartTrackingConfig.deadZoneRadius
+                    drawCircle(
+                        color = OpticalCyan.copy(alpha = 0.42f),
+                        radius = dzRadius,
+                        center = Offset(cx, cy),
+                        style = Stroke(2f)
+                    )
+                }
+
+                trackedSubject.displayBox?.let { db ->
+                    val left = db.left * w
+                    val top = db.top * h
+                    val bw = db.width * w
+                    val bh = db.height * h
+                    val right = left + bw
+                    val bottom = top + bh
+
+                    val trackColor = when (trackedSubject.status) {
+                        TrackingStatus.LOCKED -> ScopeEmerald
+                        TrackingStatus.OCCLUDED -> CinemaAmber
+                        TrackingStatus.LOST -> TallyCrimson
+                        TrackingStatus.MANUAL_HOLD -> OpticalCyan
+                        TrackingStatus.IDLE -> MistGrey
+                    }
+
+                    // Subtle full box
+                    drawRect(
+                        color = trackColor.copy(alpha = 0.4f),
+                        topLeft = Offset(left, top),
+                        size = Size(bw, bh),
+                        style = Stroke(2f)
+                    )
+
+                    // High-visibility cinema corner brackets
+                    val armW = (bw * 0.22f).coerceIn(14f, 44f)
+                    val armH = (bh * 0.22f).coerceIn(14f, 44f)
+                    val bracketStroke = 5f
+                    // Top-left
+                    drawLine(trackColor, Offset(left, top), Offset(left + armW, top), bracketStroke)
+                    drawLine(trackColor, Offset(left, top), Offset(left, top + armH), bracketStroke)
+                    // Top-right
+                    drawLine(trackColor, Offset(right, top), Offset(right - armW, top), bracketStroke)
+                    drawLine(trackColor, Offset(right, top), Offset(right, top + armH), bracketStroke)
+                    // Bottom-left
+                    drawLine(trackColor, Offset(left, bottom), Offset(left + armW, bottom), bracketStroke)
+                    drawLine(trackColor, Offset(left, bottom), Offset(left, bottom - armH), bracketStroke)
+                    // Bottom-right
+                    drawLine(trackColor, Offset(right, bottom), Offset(right - armW, bottom), bracketStroke)
+                    drawLine(trackColor, Offset(right, bottom), Offset(right, bottom - armH), bracketStroke)
+
+                    // Target center indicator
+                    drawCircle(
+                        color = trackColor,
+                        radius = 5f,
+                        center = Offset(left + bw * 0.5f, top + bh * 0.5f)
+                    )
+
+                    // Tracked Eye reticles
+                    trackedSubject.eyePointsNormalized.forEach { eye ->
+                        drawCircle(
+                            color = OpticalCyan,
+                            radius = 7f,
+                            center = Offset(eye.x * w, eye.y * h),
+                            style = Stroke(2.5f)
+                        )
+                    }
+                }
+            }
         }
 
-        // Software Portrait Blur Honest Badge
-        if (portraitModeActive && !hardwareBokehActive && portraitBlurIntensity > 0.02f) {
-            Text(
-                text = "SOFTWARE PORTRAIT BLUR",
-                style = MaterialTheme.typography.labelSmall,
-                color = CinemaAmber,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 6.dp)
-                    .background(Color(0xBB090B10), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            )
+        // Honest Digital Tracking / Software Blur Badges
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (portraitModeActive && !hardwareBokehActive && portraitBlurIntensity > 0.02f) {
+                Text(
+                    text = "SOFTWARE PORTRAIT BLUR",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CinemaAmber,
+                    modifier = Modifier
+                        .background(Color(0xBB090B10), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+            if (smartTrackingConfig.enabled) {
+                val (badgeText, badgeColor) = when (trackedSubject.status) {
+                    TrackingStatus.LOST -> "TRACKING LOST • TAP SUBJECT" to TallyCrimson
+                    TrackingStatus.OCCLUDED -> "OCCLUDED • REACQUIRING (${trackedSubject.occludedFrames})" to CinemaAmber
+                    TrackingStatus.LOCKED, TrackingStatus.MANUAL_HOLD -> {
+                        val prefix = if (smartTrackingConfig.centerLockEnabled) "DIGITAL CENTER LOCK" else "SUBJECT TRACK"
+                        val idPart = trackedSubject.trackingId?.let { " #$it" } ?: ""
+                        val modeTag = if (smartTrackingConfig.preserveOriginalVideo) " [PREVIEW ONLY]" else ""
+                        "$prefix • ${trackedSubject.label}$idPart$modeTag" to ScopeEmerald
+                    }
+                    TrackingStatus.IDLE -> "SMART TRACK ARMED • TAP SUBJECT" to OpticalCyan
+                }
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeColor,
+                    modifier = Modifier
+                        .background(Color(0xCC090B10), RoundedCornerShape(6.dp))
+                        .border(1.dp, badgeColor.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
         }
     }
 }

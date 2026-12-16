@@ -50,6 +50,9 @@ class MonitoringAnalyzer(
     var onRawVideoFrame: ((ImageProxy) -> Unit)? = null
 
     @Volatile
+    var onTrackingFrame: ((ImageProxy, List<DetectedFaceBox>) -> Unit)? = null
+
+    @Volatile
     var onTelemetryFrameAnalyzed: ((MonitoringFrameData) -> Unit)? = null
 
     private var lastFrameTimestampNs: Long = 0L
@@ -58,6 +61,7 @@ class MonitoringAnalyzer(
     override fun analyze(image: ImageProxy) {
         try {
             onRawVideoFrame?.invoke(image)
+            onTrackingFrame?.invoke(image, facesProvider())
             val timestamp = image.imageInfo.timestamp
             if (lastFrameTimestampNs > 0L) {
                 val deltaMs = (timestamp - lastFrameTimestampNs) / 1_000_000L

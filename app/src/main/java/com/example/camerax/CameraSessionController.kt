@@ -98,9 +98,11 @@ class CameraSessionController(
         videoConfig: VideoConfig,
         photoConfig: PhotoConfig,
         colorGrading: ColorGradingConfig,
+        smartTracking: SmartTrackingConfig = SmartTrackingConfig(),
         analyzer: MonitoringAnalyzer,
         gradingProvider: () -> ColorGradingConfig,
         lutProvider: () -> CubeLut3D?,
+        framingProvider: () -> VirtualFramingTransform = { VirtualFramingTransform() },
         onLiveResult: (LiveCaptureResultSnapshot) -> Unit,
         onBindError: (String) -> Unit
     ) {
@@ -236,7 +238,7 @@ class CameraSessionController(
 
             previewView.viewPort?.let { groupBuilder.setViewPort(it) }
 
-            val needsGpuProcessing = colorGrading.lutEnabled ||
+            val needsColorGpu = colorGrading.lutEnabled ||
                 colorGrading.exposureEv != 0f ||
                 colorGrading.contrast != 1f ||
                 colorGrading.saturation != 1f ||
@@ -254,12 +256,21 @@ class CameraSessionController(
                 colorGrading.flipHorizontal ||
                 colorGrading.flipVertical
 
+            val needsGpuProcessing = needsColorGpu || smartTracking.enabled
+
             if (needsGpuProcessing) {
                 val proc = gpuProcessor ?: GpuLutSurfaceProcessor(
                     gradingProvider = gradingProvider,
-                    lutProvider = lutProvider
+                    lutProvider = lutProvider,
+                    framingProvider = framingProvider
                 ).also { gpuProcessor = it }
-                val targets = if (colorGrading.bakeLutIntoVideo && shootingMode.isVideoBased) {
+
+                val applyTrackingToVideo = smartTracking.enabled &&
+                    (smartTracking.centerLockEnabled || smartTracking.stabilizationLevel != StabilizationLevel.LOW) &&
+                    !smartTracking.preserveOriginalVideo
+                val applyColorToVideo = colorGrading.bakeLutIntoVideo && needsColorGpu
+
+                val targets = if (shootingMode.isVideoBased && vc != null && (applyTrackingToVideo || applyColorToVideo)) {
                     CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
                 } else {
                     CameraEffect.PREVIEW

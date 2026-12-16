@@ -102,6 +102,8 @@ firebase-auth = { group = "com.google.firebase", name = "firebase-auth" }
 androidx-credentials = { group = "androidx.credentials", name = "credentials", version.ref = "credentials" }
 androidx-credentials-play-services = { group = "androidx.credentials", name = "credentials-play-services-auth", version.ref = "credentials" }
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
+mlkit-obj-detection = { group = "com.google.mlkit", name = "object-detection", version = "17.0.2" }
+mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version = "16.1.7" }
 
 
 [plugins]

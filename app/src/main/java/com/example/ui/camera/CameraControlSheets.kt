@@ -42,7 +42,8 @@ enum class ActiveControlSheet {
     AUDIO_PRO,
     PRESETS,
     STREAM_REMOTE,
-    AI_ASSIST
+    AI_ASSIST,
+    SMART_TRACKING
 }
 
 @Composable
@@ -1206,6 +1207,189 @@ fun AiAssistSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = SteelMuted
             )
+        }
+    }
+}
+
+@Composable
+fun SmartObjectLockSheet(
+    state: CameraUiState,
+    onUpdateTracking: ((SmartTrackingConfig) -> SmartTrackingConfig) -> Unit,
+    onResetFraming: () -> Unit,
+    onUnlockSubject: () -> Unit,
+    onClose: () -> Unit
+) {
+    val cfg = state.smartTrackingConfig
+    val subj = state.trackedSubject
+
+    ControlSheetContainer(title = "Smart Object Lock & Tracking", onClose = onClose) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Live Status & Hardware Capability Summary Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CinemaSlate),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (cfg.enabled) subj.status.label else "Smart Tracking Disabled",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = when {
+                                !cfg.enabled -> SteelMuted
+                                subj.status == TrackingStatus.LOST -> TallyCrimson
+                                subj.status == TrackingStatus.OCCLUDED -> CinemaAmber
+                                subj.status == TrackingStatus.LOCKED || subj.status == TrackingStatus.MANUAL_HOLD -> ScopeEmerald
+                                else -> OpticalCyan
+                            }
+                        )
+                        Text(
+                            text = if (subj.aiLatencyMs > 0L) "${subj.aiLatencyMs}ms • ${(subj.aiScaleFactor * 100).roundToInt()}%" else "Ready",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = OpticalCyan
+                        )
+                    }
+                    if (cfg.enabled && subj.label.isNotBlank()) {
+                        Text(
+                            text = "Target: ${subj.label}${subj.trackingId?.let { " (#$it)" } ?: ""} • Crop ${String.format("%.2fx", subj.framing.cropScale)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TungstenWhite
+                        )
+                    }
+                    Text(
+                        text = "${subj.engineBackend}. Uses real-time GPU adaptive framing (no mechanical gimbal).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SteelMuted
+                    )
+                }
+            }
+
+            // Master Toggles
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Smart Object Tracking", style = MaterialTheme.typography.titleSmall)
+                    Text("Tap any person, face, or object in preview to lock.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
+                }
+                Switch(
+                    checked = cfg.enabled,
+                    onCheckedChange = { on -> onUpdateTracking { it.copy(enabled = on) } },
+                    modifier = Modifier.testTag("smart_tracking_switch")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto Center Lock", style = MaterialTheme.typography.titleSmall)
+                    Text("Smoothly keeps tracked subject centered in frame.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
+                }
+                Switch(
+                    checked = cfg.centerLockEnabled,
+                    onCheckedChange = { on -> onUpdateTracking { it.copy(centerLockEnabled = on) } },
+                    enabled = cfg.enabled
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Preserve Original Video (Preview Only)", style = MaterialTheme.typography.titleSmall)
+                    Text("Off = apply Center Lock & EIS crop to recorded MP4.", style = MaterialTheme.typography.bodySmall, color = SteelMuted)
+                }
+                Switch(
+                    checked = cfg.preserveOriginalVideo,
+                    onCheckedChange = { on -> onUpdateTracking { it.copy(preserveOriginalVideo = on) } },
+                    enabled = cfg.enabled
+                )
+            }
+
+            // Tracking Modes
+            SectionHeader("Tracking Mode", cfg.mode.label)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                TrackingMode.entries.forEach { tm ->
+                    FilterChip(
+                        selected = cfg.mode == tm,
+                        onClick = { onUpdateTracking { it.copy(mode = tm) } },
+                        label = { Text(tm.label) }
+                    )
+                }
+            }
+
+            // Stabilization Level
+            SectionHeader("Intelligent Stabilization", cfg.stabilizationLevel.label)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StabilizationLevel.entries.forEach { lvl ->
+                    FilterChip(
+                        selected = cfg.stabilizationLevel == lvl,
+                        onClick = { onUpdateTracking { it.copy(stabilizationLevel = lvl) } },
+                        label = { Text(lvl.label) }
+                    )
+                }
+            }
+
+            // Tracking Speed
+            SectionHeader("Tracking Speed", cfg.trackingSpeed.label)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TrackingSpeed.entries.forEach { spd ->
+                    FilterChip(
+                        selected = cfg.trackingSpeed == spd,
+                        onClick = { onUpdateTracking { it.copy(trackingSpeed = spd) } },
+                        label = { Text(spd.label) }
+                    )
+                }
+            }
+
+            // Sensitivity & Dead-Zone Sliders
+            SectionHeader("Tracking Sensitivity", "${(cfg.sensitivity * 100).roundToInt()}%")
+            Slider(
+                value = cfg.sensitivity,
+                onValueChange = { s -> onUpdateTracking { it.copy(sensitivity = s) } },
+                valueRange = 0.25f..1.0f
+            )
+
+            SectionHeader("Center Dead-Zone Radius", "${(cfg.deadZoneRadius * 100).roundToInt()}%")
+            Slider(
+                value = cfg.deadZoneRadius,
+                onValueChange = { dz -> onUpdateTracking { it.copy(deadZoneRadius = dz) } },
+                valueRange = 0.02f..0.16f
+            )
+
+            // Reset & Unlock Buttons
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onResetFraming,
+                    enabled = cfg.enabled,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Reset Framing")
+                }
+                OutlinedButton(
+                    onClick = onUnlockSubject,
+                    enabled = cfg.enabled && subj.rawBox != null,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Clear Target")
+                }
+            }
         }
     }
 }

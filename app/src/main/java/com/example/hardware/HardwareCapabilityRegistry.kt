@@ -242,6 +242,14 @@ class HardwareCapabilityRegistry(
                 )
                 add(
                     FeatureVerificationEntry(
+                        category = "AI & Tracking",
+                        feature = "Smart Object Lock & Digital Tracking",
+                        status = VerificationStatus.SUPPORTED,
+                        detail = "On-device ML Kit Object/Face + YUV template tracking with digital GPU crop center-framing & ${if (profile.supportsEis || profile.supportsOis) "OIS/EIS + Gyro stabilization" else "Gyro + software EIS"} (digital crop only; no mechanical gimbal)."
+                    )
+                )
+                add(
+                    FeatureVerificationEntry(
                         category = "Connectivity & Cloud",
                         feature = "RTMP Live Streaming & Wi-Fi Multi-Cam",
                         status = VerificationStatus.SUPPORTED,

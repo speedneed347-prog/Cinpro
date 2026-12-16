@@ -4,16 +4,21 @@ import com.example.ai.OnDeviceAiAnalyzer
 import com.example.camera2.Camera2ControlApplier
 import com.example.cameracore.*
 import com.example.data.DefaultPresetsSeed
+import com.example.hardware.DeviceTelemetryMonitor
 import com.example.hardware.HardwareCapabilityRegistry
+import com.example.hardware.MotionSensorSnapshot
 import com.example.lut.LutEngine
 import com.example.monitoring.MonitoringFrameData
 import com.example.remote.RemoteCameraEngine
 import com.example.security.KeystoreSecretManager
 import com.example.streaming.RtmpStreamingEngine
+import com.example.tracking.SmartObjectTrackerEngine
+import com.example.tracking.VisionCandidate
 import com.example.video.ProxyVideoEngine
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import kotlin.math.abs
 
 class CineProUnitTests {
 
@@ -237,5 +242,118 @@ class CineProUnitTests {
         assertTrue(report.any { it.feature.contains("Variable Physical Aperture") && it.status == VerificationStatus.UNSUPPORTED })
         assertTrue(report.any { it.feature.contains("Manual ISO") && it.status == VerificationStatus.SUPPORTED })
         assertTrue(report.any { it.feature.contains("Optional Team Cloud Sync") && it.status == VerificationStatus.NOT_TESTED })
+        assertTrue(report.any { it.feature.contains("Smart Object Lock") && it.detail.contains("no mechanical gimbal") })
+    }
+
+    @Test
+    fun `SmartObjectTrackerEngine predictive framing suppresses dead-zone jitter and clamps inside UV safe bounds`() {
+        val disabled = SmartObjectTrackerEngine.computePredictiveFraming(
+            targetCenter = NormalizedPoint(0.8f, 0.8f),
+            velocity = 0.2f to 0.1f,
+            currentFraming = VirtualFramingTransform(cropScale = 1.2f, panX = 0.05f, active = true),
+            config = SmartTrackingConfig(enabled = false),
+            motion = MotionSensorSnapshot()
+        )
+        assertFalse(disabled.active)
+        assertEquals(1.0f, disabled.cropScale, 0.001f)
+        assertEquals(0f, disabled.panX, 0.001f)
+
+        // Subject inside dead-zone stays stable without panning
+        val inDeadZone = SmartObjectTrackerEngine.computePredictiveFraming(
+            targetCenter = NormalizedPoint(0.51f, 0.49f),
+            velocity = 0f to 0f,
+            currentFraming = VirtualFramingTransform(cropScale = 1.22f, panX = 0f, panY = 0f, active = true),
+            config = SmartTrackingConfig(enabled = true, centerLockEnabled = true, deadZoneRadius = 0.06f),
+            motion = MotionSensorSnapshot()
+        )
+        assertTrue(inDeadZone.active)
+        assertEquals(0f, inDeadZone.panX, 0.001f)
+        assertEquals(0f, inDeadZone.panY, 0.001f)
+
+        // Extreme off-center subject pans smoothly right/down while remaining strictly within crop safe envelope
+        var framing = VirtualFramingTransform(cropScale = 1.22f, active = true)
+        repeat(15) {
+            framing = SmartObjectTrackerEngine.computePredictiveFraming(
+                targetCenter = NormalizedPoint(0.95f, 0.90f),
+                velocity = 0.4f to 0.3f,
+                currentFraming = framing,
+                config = SmartTrackingConfig(
+                    enabled = true,
+                    centerLockEnabled = true,
+                    trackingSpeed = TrackingSpeed.FAST,
+                    stabilizationLevel = StabilizationLevel.HIGH
+                ),
+                motion = MotionSensorSnapshot(hasHardwareGyro = true, shakeDeltaX = 0.02f, shakeDeltaY = -0.01f, shakeRollRad = 0.02f)
+            )
+        }
+        assertTrue(framing.panX > 0.05f)
+        assertTrue(framing.panY > 0.05f)
+        val maxAllowedPan = 0.5f * (1f - 1f / framing.cropScale)
+        assertTrue(abs(framing.panX) <= maxAllowedPan)
+        assertTrue(abs(framing.panY) <= maxAllowedPan)
+    }
+
+    @Test
+    fun `SmartObjectTrackerEngine unprojectScreenToRaw and mapRawBoxToDisplay round-trip accurately`() {
+        val framing = VirtualFramingTransform(
+            cropScale = 1.30f,
+            panX = 0.06f,
+            panY = -0.04f,
+            rollCorrectionRad = 0.03f,
+            active = true
+        )
+        val rawPt = NormalizedPoint(0.58f, 0.44f)
+        val screenPt = SmartObjectTrackerEngine.mapRawPointToDisplay(rawPt, framing)
+        val roundTrip = SmartObjectTrackerEngine.unprojectScreenToRaw(screenPt.x, screenPt.y, framing)
+        assertEquals(rawPt.x, roundTrip.x, 0.003f)
+        assertEquals(rawPt.y, roundTrip.y, 0.003f)
+
+        val mappedBox = SmartObjectTrackerEngine.mapRawBoxToDisplay(
+            NormalizedBox(0.45f, 0.35f, 0.65f, 0.60f),
+            framing
+        )
+        assertTrue(mappedBox.width > 0.1f)
+        assertTrue(mappedBox.height > 0.1f)
+    }
+
+    @Test
+    fun `SmartObjectTrackerEngine candidate selection locks onto tapped subject and computes IoU`() {
+        val person = VisionCandidate(1, "PERSON", "Person", NormalizedBox(0.10f, 0.20f, 0.35f, 0.85f))
+        val cup = VisionCandidate(2, "OBJECT", "Mug", NormalizedBox(0.65f, 0.50f, 0.80f, 0.70f))
+        val tappedCup = SmartObjectTrackerEngine.selectBestCandidateForPoint(
+            point = NormalizedPoint(0.72f, 0.60f),
+            candidates = listOf(person, cup),
+            mode = TrackingMode.CENTER_LOCK
+        )
+        assertNotNull(tappedCup)
+        assertEquals(2, tappedCup?.id)
+
+        val iouSame = SmartObjectTrackerEngine.computeIoU(cup.box, cup.box)
+        assertEquals(1.0f, iouSame, 0.001f)
+        val iouDisjoint = SmartObjectTrackerEngine.computeIoU(person.box, cup.box)
+        assertEquals(0f, iouDisjoint, 0.001f)
+    }
+
+    @Test
+    fun `DeviceTelemetryMonitor stepGyroHighPass dampens shake and respects bounds`() {
+        val (x1, y1, r1) = DeviceTelemetryMonitor.stepGyroHighPass(
+            curX = 0f,
+            curY = 0f,
+            curRoll = 0f,
+            gyroPitchRadSec = 2.0f,
+            gyroYawRadSec = -2.0f,
+            gyroRollRadSec = 1.5f,
+            dtSec = 0.02f
+        )
+        assertTrue(x1 > 0f)
+        assertTrue(y1 > 0f)
+        assertTrue(r1 < 0f)
+        assertTrue(abs(x1) <= 0.08f)
+        assertTrue(abs(y1) <= 0.08f)
+        assertTrue(abs(r1) <= 0.10f)
+
+        // When angular velocity stops, high-pass integrator decays toward 0
+        val (x2, _, _) = DeviceTelemetryMonitor.stepGyroHighPass(x1, y1, r1, 0f, 0f, 0f, 0.02f)
+        assertTrue(abs(x2) < abs(x1))
     }
 }

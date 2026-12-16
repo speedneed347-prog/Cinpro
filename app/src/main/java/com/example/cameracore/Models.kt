@@ -229,7 +229,8 @@ enum class FunctionKeyAction(val label: String) {
     RACK_FOCUS("Rack Focus A↔B"),
     TOGGLE_AE_LOCK("AE Lock"),
     TOGGLE_AF_LOCK("AF Lock"),
-    MARK_TIMECODE("Mark Clip")
+    MARK_TIMECODE("Mark Clip"),
+    TOGGLE_SMART_TRACK("Smart Track")
 }
 
 enum class VolumeKeyShortcut(val label: String) {
@@ -250,6 +251,89 @@ data class FeatureVerificationEntry(
     val feature: String,
     val status: VerificationStatus,
     val detail: String
+)
+
+enum class TrackingMode(val label: String) {
+    CENTER_LOCK("Center Lock"),
+    FACE("Face Tracking"),
+    EYE("Eye Tracking"),
+    PERSON("Person Tracking"),
+    GENERAL_OBJECT("Object Tracking"),
+    SMOOTH_FOLLOW("Smooth Follow"),
+    MANUAL("Manual Lock")
+}
+
+enum class StabilizationLevel(val label: String, val cropMarginZoom: Float, val gyroWeight: Float) {
+    LOW("Low", 1.06f, 0.35f),
+    MEDIUM("Medium", 1.15f, 0.65f),
+    HIGH("High", 1.25f, 0.90f)
+}
+
+enum class TrackingSpeed(val label: String, val followGain: Float, val predictionHorizonSec: Float) {
+    SLOW("Slow", 0.14f, 0.05f),
+    NORMAL("Normal", 0.28f, 0.10f),
+    FAST("Fast", 0.46f, 0.14f)
+}
+
+enum class TrackingStatus(val label: String) {
+    IDLE("Tap Subject to Track"),
+    LOCKED("Locked"),
+    OCCLUDED("Occluded — Reacquiring"),
+    LOST("Tracking Lost"),
+    MANUAL_HOLD("Manual Lock")
+}
+
+data class SmartTrackingConfig(
+    val enabled: Boolean = false,
+    val centerLockEnabled: Boolean = true,
+    val preserveOriginalVideo: Boolean = false,
+    val mode: TrackingMode = TrackingMode.CENTER_LOCK,
+    val stabilizationLevel: StabilizationLevel = StabilizationLevel.MEDIUM,
+    val trackingSpeed: TrackingSpeed = TrackingSpeed.NORMAL,
+    val sensitivity: Float = 0.72f,
+    val deadZoneRadius: Float = 0.06f
+)
+
+data class VirtualFramingTransform(
+    val cropScale: Float = 1.0f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val rollCorrectionRad: Float = 0f,
+    val active: Boolean = false
+)
+
+data class NormalizedPoint(val x: Float, val y: Float)
+
+data class NormalizedBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0f)
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+
+    fun toRectF(): RectF = RectF(left, top, right, bottom)
+}
+
+data class TrackedSubjectState(
+    val status: TrackingStatus = TrackingStatus.IDLE,
+    val trackingId: Int? = null,
+    val label: String = "",
+    val rawBox: NormalizedBox? = null,
+    val displayBox: NormalizedBox? = null,
+    val eyePointsNormalized: List<NormalizedPoint> = emptyList(),
+    val confidence: Float = 0f,
+    val velocityX: Float = 0f,
+    val velocityY: Float = 0f,
+    val occludedFrames: Int = 0,
+    val lostAlertActive: Boolean = false,
+    val aiLatencyMs: Long = 0L,
+    val aiScaleFactor: Float = 1.0f,
+    val engineBackend: String = "Digital AI + GPU Crop",
+    val framing: VirtualFramingTransform = VirtualFramingTransform()
 )
 
 data class AiSceneInsight(

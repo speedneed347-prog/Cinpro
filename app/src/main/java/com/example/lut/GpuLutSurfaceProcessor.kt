@@ -17,6 +17,7 @@ import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
 import com.example.cameracore.ColorGradingConfig
+import com.example.cameracore.VirtualFramingTransform
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -24,7 +25,8 @@ import java.util.concurrent.Executor
 
 class GpuLutSurfaceProcessor(
     private val gradingProvider: () -> ColorGradingConfig,
-    private val lutProvider: () -> CubeLut3D?
+    private val lutProvider: () -> CubeLut3D?,
+    private val framingProvider: () -> VirtualFramingTransform = { VirtualFramingTransform() }
 ) : SurfaceProcessor {
 
     private val glThread = HandlerThread("CineProGLProcessor").apply { start() }
@@ -61,6 +63,7 @@ class GpuLutSurfaceProcessor(
     private var uRgbGainLoc = -1
     private var uSharpnessLoc = -1
     private var uFlipLoc = -1
+    private var uFrameTransformLoc = -1
 
     private val outputSurfaces = mutableMapOf<SurfaceOutput, Pair<Surface, EGLSurface>>()
     private val texMatrix = FloatArray(16)
@@ -140,6 +143,7 @@ class GpuLutSurfaceProcessor(
         st.getTransformMatrix(texMatrix)
 
         val grading = gradingProvider()
+        val framing = framingProvider()
         val lut = if (grading.lutEnabled) lutProvider() else null
         if (lut != null && lut.id != loadedLutId) {
             uploadLutTexture(lut)
@@ -184,6 +188,17 @@ class GpuLutSurfaceProcessor(
                 if (grading.flipHorizontal) 1f else 0f,
                 if (grading.flipVertical) 1f else 0f
             )
+            if (framing.active) {
+                GLES20.glUniform4f(
+                    uFrameTransformLoc,
+                    framing.panX,
+                    framing.panY,
+                    framing.cropScale.coerceIn(1.0f, 1.6f),
+                    framing.rollCorrectionRad
+                )
+            } else {
+                GLES20.glUniform4f(uFrameTransformLoc, 0f, 0f, 1f, 0f)
+            }
 
             quadVertices.position(0)
             GLES20.glEnableVertexAttribArray(0)
@@ -272,6 +287,7 @@ class GpuLutSurfaceProcessor(
         uRgbGainLoc = GLES20.glGetUniformLocation(program, "uRgbGain")
         uSharpnessLoc = GLES20.glGetUniformLocation(program, "uSharpness")
         uFlipLoc = GLES20.glGetUniformLocation(program, "uFlip")
+        uFrameTransformLoc = GLES20.glGetUniformLocation(program, "uFrameTransform")
     }
 
     private fun buildProgram(vsSource: String, fsSource: String): Int {
@@ -322,18 +338,18 @@ class GpuLutSurfaceProcessor(
         private const val VERTEX_SHADER = """
             attribute vec2 aPosition;
             attribute vec2 aTexCoord;
-            uniform mat4 uTexMatrix;
-            varying vec2 vTexCoord;
+            varying vec2 vScreenCoord;
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
-                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+                vScreenCoord = aTexCoord;
             }
         """
 
         private const val FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
-            varying vec2 vTexCoord;
+            varying vec2 vScreenCoord;
+            uniform mat4 uTexMatrix;
             uniform samplerExternalOES uOesTex;
             uniform sampler2D uLutTex;
             uniform float uLutEnabled;
@@ -352,6 +368,7 @@ class GpuLutSurfaceProcessor(
             uniform vec3 uRgbGain;
             uniform float uSharpness;
             uniform vec2 uFlip;
+            uniform vec4 uFrameTransform;
 
             vec3 sampleLut3D(vec3 color, float size) {
                 float slice = color.b * (size - 1.0);
@@ -370,7 +387,19 @@ class GpuLutSurfaceProcessor(
             }
 
             void main() {
-                vec2 uv = vTexCoord;
+                vec2 screenUv = vScreenCoord;
+                if (uFrameTransform.z > 1.001 || abs(uFrameTransform.x) > 0.0005 || abs(uFrameTransform.y) > 0.0005 || abs(uFrameTransform.w) > 0.0005) {
+                    vec2 centered = screenUv - vec2(0.5, 0.5);
+                    if (abs(uFrameTransform.w) > 0.0005) {
+                        float cR = cos(uFrameTransform.w);
+                        float sR = sin(uFrameTransform.w);
+                        centered = vec2(centered.x * cR - centered.y * sR, centered.x * sR + centered.y * cR);
+                    }
+                    screenUv = vec2(0.5, 0.5) + (centered / max(uFrameTransform.z, 1.0)) + vec2(uFrameTransform.x, -uFrameTransform.y);
+                    screenUv = clamp(screenUv, 0.001, 0.999);
+                }
+
+                vec2 uv = (uTexMatrix * vec4(screenUv, 0.0, 1.0)).xy;
                 if (uFlip.x > 0.5) uv.x = 1.0 - uv.x;
                 if (uFlip.y > 0.5) uv.y = 1.0 - uv.y;
                 vec4 tex = texture2D(uOesTex, uv);

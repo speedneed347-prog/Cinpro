@@ -15,6 +15,7 @@ import com.example.photo.PhotoCaptureEngine
 import com.example.remote.RemoteCameraEngine
 import com.example.security.KeystoreSecretManager
 import com.example.streaming.RtmpStreamingEngine
+import com.example.tracking.SmartObjectTrackerEngine
 import com.example.video.ProxyVideoEngine
 import com.example.video.TimeLapseMuxerEngine
 import com.example.video.VideoRecordingEngine
@@ -36,6 +37,7 @@ class CineProContainer(context: Context) {
     val proxyEngine: ProxyVideoEngine by lazy { ProxyVideoEngine(appContext) }
     val timeLapseEngine: TimeLapseMuxerEngine by lazy { TimeLapseMuxerEngine(appContext) }
     val aiAnalyzer: OnDeviceAiAnalyzer by lazy { OnDeviceAiAnalyzer() }
+    val smartTrackerEngine: SmartObjectTrackerEngine by lazy { SmartObjectTrackerEngine() }
     val rtmpEngine: RtmpStreamingEngine by lazy { RtmpStreamingEngine(secretManager) }
     val remoteEngine: RemoteCameraEngine by lazy { RemoteCameraEngine(appContext, database.productionDao()) }
     val cloudSyncManager: CloudSyncManager by lazy {
